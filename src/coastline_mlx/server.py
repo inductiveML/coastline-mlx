@@ -1,0 +1,701 @@
+"""OpenAI-compatible HTTP/SSE inference server for Coastline MLX."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any, AsyncGenerator, Dict, Generator, List, Optional, Sequence, Set, Tuple, Union
+
+import mlx.core as mx
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from coastline_mlx.model import CoastlineQwen38Model
+from coastline_mlx.mtp import (
+    CoastlineMTPDrafter,
+    SpeculativeStats,
+    speculative_stream_generate,
+    stream_generate_tokens,
+)
+
+
+def _get_active_memory_gb() -> float:
+    return float(mx.get_active_memory()) / 1e9 if hasattr(mx, "get_active_memory") else 0.0
+
+
+def _get_peak_memory_gb() -> float:
+    return float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else 0.0
+
+
+# ==============================================================================
+# OpenAI Request Schemas
+# ==============================================================================
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: Union[str, List[Dict[str, Any]], None] = ""
+
+
+class StreamOptions(BaseModel):
+    include_usage: bool = False
+
+
+class ChatCompletionRequest(BaseModel):
+    model: Optional[str] = None
+    messages: List[ChatMessage]
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    top_p: float = Field(default=0.95, gt=0.0, le=1.0)
+    top_k: int = Field(default=20, ge=0)
+    max_tokens: Optional[int] = Field(default=None, ge=1)
+    max_completion_tokens: Optional[int] = Field(default=None, ge=1)
+    stop: Optional[Union[str, List[str]]] = None
+    stream: bool = False
+    stream_options: Optional[StreamOptions] = None
+    seed: Optional[int] = None
+
+
+class CompletionRequest(BaseModel):
+    model: Optional[str] = None
+    prompt: Union[str, List[str]]
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    top_p: float = Field(default=0.95, gt=0.0, le=1.0)
+    top_k: int = Field(default=20, ge=0)
+    max_tokens: int = Field(default=512, ge=1)
+    stop: Optional[Union[str, List[str]]] = None
+    stream: bool = False
+    stream_options: Optional[StreamOptions] = None
+    seed: Optional[int] = None
+
+
+# ==============================================================================
+# Single-GPU Lock-Guarded Generation Engine
+# ==============================================================================
+
+
+@dataclass
+class GenerationDelta:
+    text: str
+    finish_reason: Optional[str]
+    prompt_tokens: int
+    completion_tokens: int
+    generation_tps: float
+
+
+def _normalize_stop_list(stop: Optional[Union[str, List[str]]]) -> List[str]:
+    if stop is None:
+        return []
+    if isinstance(stop, str):
+        return [stop] if stop else []
+    return [s for s in stop if isinstance(s, str) and len(s) > 0]
+
+
+def _extract_message_text(content: Union[str, List[Dict[str, Any]], None]) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    parts: List[str] = []
+    for item in content:
+        if isinstance(item, dict) and item.get("type") == "text":
+            parts.append(str(item.get("text", "")))
+    return "".join(parts)
+
+
+class CoastlineEngine:
+    """Thread-safe single-GPU inference engine powering the OpenAI HTTP/SSE server."""
+
+    def __init__(
+        self,
+        model: CoastlineQwen38Model,
+        tokenizer: Any,
+        eos_token_ids: Set[int],
+        *,
+        model_id: str,
+        drafter: Optional[CoastlineMTPDrafter] = None,
+        mtp_steps: int = 5,
+        mtp_shortlist: int = 32768,
+        mtp_dynamic: str = "fixed",
+        mtp_conf_thresh: float = 0.45,
+        mtp_k_min: int = 3,
+        mtp_k_max: int = 5,
+        default_max_tokens: int = 512,
+    ) -> None:
+        self.model = model
+        self.drafter = drafter
+        self.tokenizer = tokenizer
+        self.eos_token_ids = set(eos_token_ids)
+        self.model_id = str(model_id)
+        self.created_ts = int(time.time())
+
+        self.mtp_steps = int(mtp_steps)
+        self.mtp_shortlist = int(mtp_shortlist)
+        self.mtp_dynamic = str(mtp_dynamic)
+        self.mtp_conf_thresh = float(mtp_conf_thresh)
+        self.mtp_k_min = int(mtp_k_min)
+        self.mtp_k_max = int(mtp_k_max)
+        self.default_max_tokens = int(default_max_tokens)
+
+        # Materialize all model/drafter weights on the owning thread before worker dispatch
+        mx.eval(self.model.parameters())
+        if self.drafter is not None:
+            mx.eval(self.drafter.parameters())
+
+        self._gpu_lock = asyncio.Lock()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")
+
+    def format_chat_prompt(self, messages: Sequence[ChatMessage]) -> str:
+        norm = [{"role": m.role, "content": _extract_message_text(m.content)} for m in messages]
+        if hasattr(self.tokenizer, "apply_chat_template") and getattr(
+            self.tokenizer, "chat_template", None
+        ):
+            return self.tokenizer.apply_chat_template(
+                norm,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        # Clean fallback for custom/minimal tokenizers without a chat template
+        lines = [f"{m['role']}: {m['content']}" for m in norm]
+        lines.append("assistant:")
+        return "\n".join(lines)
+
+    def encode_prompt(self, prompt_text: str) -> List[int]:
+        ids = self.tokenizer.encode(prompt_text, add_special_tokens=False)
+        if not ids:
+            bos = getattr(self.tokenizer, "bos_token_id", None)
+            if isinstance(bos, int):
+                return [bos]
+            return [0]
+        return [int(x) for x in ids]
+
+    def _generate_sync(
+        self,
+        prompt_ids: List[int],
+        *,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        stop_strings: List[str],
+        seed: Optional[int],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Generator[GenerationDelta, None, None]:
+        if seed is not None:
+            mx.random.seed(int(seed))
+
+        prompt_len = len(prompt_ids)
+        if self.drafter is not None:
+            stats = SpeculativeStats()
+            step_iter: Any = speculative_stream_generate(
+                self.model,
+                self.drafter,
+                prompt_ids,
+                max_tokens=max_tokens,
+                num_draft_tokens=self.mtp_steps,
+                temp=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                eos_token_ids=self.eos_token_ids,
+                shortlist_size=self.mtp_shortlist,
+                dynamic_mode=self.mtp_dynamic,
+                conf_threshold=self.mtp_conf_thresh,
+                k_min=self.mtp_k_min,
+                k_max=self.mtp_k_max,
+                stats_out=stats,
+            )
+        else:
+            step_iter = stream_generate_tokens(
+                self.model,
+                prompt_ids,
+                max_tokens=max_tokens,
+                temp=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                eos_token_ids=self.eos_token_ids,
+            )
+
+        generated_ids: List[int] = []
+        emitted_len = 0
+        hold_back = (max(len(s) for s in stop_strings) - 1) if stop_strings else 0
+        finish_reason: Optional[str] = None
+        last_tps = 0.0
+
+        for step in step_iter:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            last_tps = float(step.generation_tps)
+            if step.token in self.eos_token_ids:
+                finish_reason = "stop"
+                break
+
+            generated_ids.append(int(step.token))
+            decoded = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+
+            # Check stop strings across any unemitted tail
+            if stop_strings:
+                tail = decoded[emitted_len:]
+                hit_pos: Optional[int] = None
+                for s in stop_strings:
+                    idx = tail.find(s)
+                    if idx != -1 and (hit_pos is None or idx < hit_pos):
+                        hit_pos = idx
+                if hit_pos is not None:
+                    delta_txt = tail[:hit_pos]
+                    emitted_len = len(decoded)
+                    finish_reason = "stop"
+                    yield GenerationDelta(
+                        text=delta_txt,
+                        finish_reason="stop",
+                        prompt_tokens=prompt_len,
+                        completion_tokens=len(generated_ids),
+                        generation_tps=last_tps,
+                    )
+                    return
+
+            # Emit safe prefix (avoid splitting incomplete UTF-8 or potential stop string prefix)
+            safe_end = len(decoded) - hold_back
+            if safe_end > emitted_len:
+                candidate = decoded[emitted_len:safe_end]
+                if candidate.endswith("\ufffd"):
+                    candidate = candidate.rstrip("\ufffd")
+                if candidate:
+                    emitted_len += len(candidate)
+                    yield GenerationDelta(
+                        text=candidate,
+                        finish_reason=None,
+                        prompt_tokens=prompt_len,
+                        completion_tokens=len(generated_ids),
+                        generation_tps=last_tps,
+                    )
+
+        # Flush any buffered tail characters at completion
+        if generated_ids:
+            decoded_final = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+            tail = decoded_final[emitted_len:]
+        else:
+            tail = ""
+
+        if finish_reason is None:
+            finish_reason = "length" if len(generated_ids) >= max_tokens else "stop"
+
+        mx.clear_cache()
+        yield GenerationDelta(
+            text=tail,
+            finish_reason=finish_reason,
+            prompt_tokens=prompt_len,
+            completion_tokens=len(generated_ids),
+            generation_tps=last_tps,
+        )
+
+    async def generate_complete(
+        self,
+        prompt_ids: List[int],
+        *,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        stop_strings: List[str],
+        seed: Optional[int],
+    ) -> Tuple[str, str, int, int, float]:
+        """Run a full non-streaming generation under the single-GPU lock."""
+        def _run() -> Tuple[str, str, int, int, float]:
+            chunks: List[str] = []
+            finish = "stop"
+            p_toks = len(prompt_ids)
+            c_toks = 0
+            tps = 0.0
+            for d in self._generate_sync(
+                prompt_ids,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                stop_strings=stop_strings,
+                seed=seed,
+            ):
+                if d.text:
+                    chunks.append(d.text)
+                if d.finish_reason is not None:
+                    finish = d.finish_reason
+                p_toks = d.prompt_tokens
+                c_toks = d.completion_tokens
+                tps = d.generation_tps
+            return "".join(chunks), finish, p_toks, c_toks, tps
+
+        loop = asyncio.get_running_loop()
+        async with self._gpu_lock:
+            return await loop.run_in_executor(self._executor, _run)
+
+    async def generate_stream(
+        self,
+        prompt_ids: List[int],
+        *,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        stop_strings: List[str],
+        seed: Optional[int],
+    ) -> AsyncGenerator[GenerationDelta, None]:
+        """Stream generation deltas under the single-GPU lock without blocking the event loop."""
+        loop = asyncio.get_running_loop()
+        async with self._gpu_lock:
+            queue: asyncio.Queue[Optional[Union[GenerationDelta, BaseException]]] = asyncio.Queue()
+            cancel_event = threading.Event()
+
+            def _producer() -> None:
+                try:
+                    for delta in self._generate_sync(
+                        prompt_ids,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        stop_strings=stop_strings,
+                        seed=seed,
+                        cancel_event=cancel_event,
+                    ):
+                        loop.call_soon_threadsafe(queue.put_nowait, delta)
+                except BaseException as exc:  # pragma: no cover - propagated to caller
+                    loop.call_soon_threadsafe(queue.put_nowait, exc)
+                finally:
+                    loop.call_soon_threadsafe(queue.put_nowait, None)
+
+            fut = loop.run_in_executor(self._executor, _producer)
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    if isinstance(item, BaseException):
+                        raise item
+                    yield item
+            finally:
+                cancel_event.set()
+                await fut
+
+
+# ==============================================================================
+# FastAPI Application Factory
+# ==============================================================================
+
+
+def create_app(engine: CoastlineEngine) -> FastAPI:
+    """Create the OpenAI-compatible FastAPI app bound to `engine`."""
+    app = FastAPI(
+        title="Coastline MLX Server",
+        version="0.1.0",
+        description="OpenAI-compatible Apple Silicon MLX inference server by inductive.ml",
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/health")
+    async def health() -> Dict[str, Any]:
+        return {
+            "status": "ok",
+            "model": engine.model_id,
+            "mtp_enabled": engine.drafter is not None,
+            "active_memory_gb": round(_get_active_memory_gb(), 3),
+            "peak_memory_gb": round(_get_peak_memory_gb(), 3),
+        }
+
+    @app.get("/v1/models")
+    async def list_models() -> Dict[str, Any]:
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": engine.model_id,
+                    "object": "model",
+                    "created": engine.created_ts,
+                    "owned_by": "inductive.ml",
+                }
+            ],
+        }
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(req: ChatCompletionRequest):
+        if not req.messages:
+            raise HTTPException(status_code=400, detail="messages must be non-empty")
+
+        prompt_text = engine.format_chat_prompt(req.messages)
+        prompt_ids = engine.encode_prompt(prompt_text)
+        max_tokens = (
+            req.max_completion_tokens
+            if req.max_completion_tokens is not None
+            else (req.max_tokens if req.max_tokens is not None else engine.default_max_tokens)
+        )
+        stop_strings = _normalize_stop_list(req.stop)
+        completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        model_name = req.model or engine.model_id
+
+        if not req.stream:
+            text, finish_reason, p_toks, c_toks, tps = await engine.generate_complete(
+                prompt_ids,
+                max_tokens=max_tokens,
+                temperature=req.temperature,
+                top_p=req.top_p,
+                top_k=req.top_k,
+                stop_strings=stop_strings,
+                seed=req.seed,
+            )
+            payload = {
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model_name,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": text},
+                        "finish_reason": finish_reason,
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": p_toks,
+                    "completion_tokens": c_toks,
+                    "total_tokens": p_toks + c_toks,
+                },
+            }
+            return JSONResponse(
+                content=payload,
+                headers={"X-Coastline-TPS": f"{tps:.2f}"},
+            )
+
+        include_usage = bool(req.stream_options and req.stream_options.include_usage)
+
+        async def _sse_chat() -> AsyncGenerator[str, None]:
+            sent_role = False
+            last_p, last_c = len(prompt_ids), 0
+            async for delta in engine.generate_stream(
+                prompt_ids,
+                max_tokens=max_tokens,
+                temperature=req.temperature,
+                top_p=req.top_p,
+                top_k=req.top_k,
+                stop_strings=stop_strings,
+                seed=req.seed,
+            ):
+                last_p = delta.prompt_tokens
+                last_c = delta.completion_tokens
+                if not sent_role:
+                    role_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": ""},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(role_chunk)}\n\n"
+                    sent_role = True
+
+                if delta.text:
+                    txt_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": delta.text},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(txt_chunk)}\n\n"
+
+                if delta.finish_reason is not None:
+                    end_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": delta.finish_reason,
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(end_chunk)}\n\n"
+
+            if include_usage:
+                usage_chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": last_p,
+                        "completion_tokens": last_c,
+                        "total_tokens": last_p + last_c,
+                    },
+                }
+                yield f"data: {json.dumps(usage_chunk)}\n\n"
+
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            _sse_chat(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Coastline-Mode": "mtp" if engine.drafter is not None else "plain",
+            },
+        )
+
+    @app.post("/v1/completions")
+    async def completions(req: CompletionRequest):
+        prompt_text = req.prompt[0] if isinstance(req.prompt, list) else req.prompt
+        if not prompt_text:
+            raise HTTPException(status_code=400, detail="prompt must be non-empty")
+
+        prompt_ids = engine.encode_prompt(prompt_text)
+        stop_strings = _normalize_stop_list(req.stop)
+        completion_id = f"cmpl-{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        model_name = req.model or engine.model_id
+
+        if not req.stream:
+            text, finish_reason, p_toks, c_toks, tps = await engine.generate_complete(
+                prompt_ids,
+                max_tokens=req.max_tokens,
+                temperature=req.temperature,
+                top_p=req.top_p,
+                top_k=req.top_k,
+                stop_strings=stop_strings,
+                seed=req.seed,
+            )
+            payload = {
+                "id": completion_id,
+                "object": "text_completion",
+                "created": created,
+                "model": model_name,
+                "choices": [
+                    {
+                        "index": 0,
+                        "text": text,
+                        "logprobs": None,
+                        "finish_reason": finish_reason,
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": p_toks,
+                    "completion_tokens": c_toks,
+                    "total_tokens": p_toks + c_toks,
+                },
+            }
+            return JSONResponse(
+                content=payload,
+                headers={"X-Coastline-TPS": f"{tps:.2f}"},
+            )
+
+        include_usage = bool(req.stream_options and req.stream_options.include_usage)
+
+        async def _sse_text() -> AsyncGenerator[str, None]:
+            last_p, last_c = len(prompt_ids), 0
+            async for delta in engine.generate_stream(
+                prompt_ids,
+                max_tokens=req.max_tokens,
+                temperature=req.temperature,
+                top_p=req.top_p,
+                top_k=req.top_k,
+                stop_strings=stop_strings,
+                seed=req.seed,
+            ):
+                last_p = delta.prompt_tokens
+                last_c = delta.completion_tokens
+                if delta.text or delta.finish_reason is not None:
+                    chunk = {
+                        "id": completion_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "text": delta.text,
+                                "logprobs": None,
+                                "finish_reason": delta.finish_reason,
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(chunk)}\n\n"
+
+            if include_usage:
+                usage_chunk = {
+                    "id": completion_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": last_p,
+                        "completion_tokens": last_c,
+                        "total_tokens": last_p + last_c,
+                    },
+                }
+                yield f"data: {json.dumps(usage_chunk)}\n\n"
+
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            _sse_text(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Coastline-Mode": "mtp" if engine.drafter is not None else "plain",
+            },
+        )
+
+    return app
+
+
+def run_server(
+    engine: CoastlineEngine,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+) -> None:
+    """Start the Uvicorn HTTP server for `engine`."""
+    import uvicorn
+
+    app = create_app(engine)
+    uvicorn.run(app, host=host, port=int(port), log_level="info")
+
+
+__all__ = [
+    "ChatMessage",
+    "ChatCompletionRequest",
+    "CompletionRequest",
+    "GenerationDelta",
+    "CoastlineEngine",
+    "create_app",
+    "run_server",
+]

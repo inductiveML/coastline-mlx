@@ -1,0 +1,28 @@
+# Python & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Model binaries & caches (never commit large weights)
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.gguf
+*.tar.gz
+*.npz
+.cache/
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/

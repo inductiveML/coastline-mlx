@@ -1,0 +1,522 @@
+"""Coastline MLX Command-Line Interface (`coastline serve | chat | bench`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+import mlx.core as mx
+
+from coastline_mlx.hub import DEFAULT_MODEL_ID, load_model_and_tokenizer
+from coastline_mlx.mtp import (
+    SpeculativeStats,
+    sample_next_token,
+    speculative_stream_generate,
+    stream_generate_tokens,
+)
+from coastline_mlx.server import CoastlineEngine, run_server
+
+
+def _get_active_gb() -> float:
+    return float(mx.get_active_memory()) / 1e9 if hasattr(mx, "get_active_memory") else 0.0
+
+
+def _get_peak_gb() -> float:
+    return float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else 0.0
+
+
+def _reset_peak_memory() -> None:
+    if hasattr(mx, "reset_peak_memory"):
+        mx.reset_peak_memory()
+
+
+def _add_model_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "model",
+        nargs="?",
+        default=DEFAULT_MODEL_ID,
+        help=f"Local model directory or Hugging Face repo ID (default: {DEFAULT_MODEL_ID})",
+    )
+    p.add_argument(
+        "--mtp",
+        dest="use_mtp",
+        action="store_true",
+        default=True,
+        help="Enable lossless native Multi-Token Prediction speculative decoding (default: enabled)",
+    )
+    p.add_argument(
+        "--no-mtp",
+        dest="use_mtp",
+        action="store_false",
+        help="Disable MTP speculative decoding and run standalone single-token decode",
+    )
+    p.add_argument(
+        "--mtp-model",
+        type=str,
+        default=None,
+        help="Override path or Hugging Face repo ID for the 4-bit MTP drafter",
+    )
+    p.add_argument(
+        "--mtp-steps",
+        type=int,
+        default=5,
+        help="Speculative draft tokens per verification cycle (default: 5)",
+    )
+    p.add_argument(
+        "--mtp-shortlist",
+        type=int,
+        default=32768,
+        help="Draft-only vocabulary shortlist base size (default: 32768; 0 = full vocabulary)",
+    )
+    p.add_argument(
+        "--mtp-dynamic",
+        type=str,
+        default="fixed",
+        choices=["fixed", "two_stage", "per_step"],
+        help="Draft length schedule: fixed (zero-sync default), two_stage, or per_step",
+    )
+    p.add_argument(
+        "--mtp-conf-thresh",
+        type=float,
+        default=0.45,
+        help="Confidence threshold for dynamic draft schedules (default: 0.45)",
+    )
+    p.add_argument(
+        "--mtp-k-min",
+        type=int,
+        default=3,
+        help="Minimum draft steps for dynamic schedules (default: 3)",
+    )
+    p.add_argument(
+        "--mtp-k-max",
+        type=int,
+        default=5,
+        help="Maximum draft steps for dynamic schedules (default: 5)",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="coastline",
+        description="Coastline MLX — Apple Silicon sub-2-bit inference runtime & OpenAI server by inductive.ml",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # 1. serve
+    p_serve = sub.add_parser(
+        "serve",
+        help="Start a local OpenAI-compatible HTTP/SSE server (/v1/chat/completions, /v1/completions)",
+    )
+    _add_model_args(p_serve)
+    p_serve.add_argument("--host", type=str, default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
+    p_serve.add_argument(
+        "--served-model-name",
+        type=str,
+        default=None,
+        help="Model ID reported by /v1/models (defaults to model argument)",
+    )
+    p_serve.add_argument(
+        "--default-max-tokens",
+        type=int,
+        default=512,
+        help="Default max_tokens when omitted by a client (default: 512)",
+    )
+
+    # 2. chat
+    p_chat = sub.add_parser(
+        "chat",
+        help="Stream a response for --prompt or launch an interactive terminal chat session",
+    )
+    _add_model_args(p_chat)
+    p_chat.add_argument("--prompt", type=str, default=None, help="Single prompt (omit for interactive REPL)")
+    p_chat.add_argument("--system", type=str, default=None, help="Optional system prompt")
+    p_chat.add_argument("--max-tokens", type=int, default=512, help="Maximum tokens to generate (default: 512)")
+    p_chat.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (default: 0.0 greedy)")
+    p_chat.add_argument("--top-p", type=float, default=0.95, help="Nucleus sampling top-p (default: 0.95)")
+    p_chat.add_argument("--top-k", type=int, default=20, help="Top-k sampling cutoff (default: 20)")
+    p_chat.add_argument("--seed", type=int, default=42, help="PRNG seed (default: 42)")
+    p_chat.add_argument(
+        "--no-chat-template",
+        action="store_true",
+        help="Send raw prompt text without applying the tokenizer chat template",
+    )
+
+    # 3. bench
+    p_bench = sub.add_parser(
+        "bench",
+        help="Benchmark Apple Silicon prompt processing (pp512), decode speed (tg128), and Metal RAM",
+    )
+    _add_model_args(p_bench)
+    p_bench.add_argument("--pp-len", type=int, default=512, help="Prompt processing length (default: 512)")
+    p_bench.add_argument("--tg-len", type=int, default=128, help="Decode generation length (default: 128)")
+    p_bench.add_argument("--json-out", type=str, default=None, help="Optional JSON file path for metrics")
+
+    return parser
+
+
+def _stream_single_turn(
+    model: Any,
+    drafter: Any,
+    tokenizer: Any,
+    eos_ids: set[int],
+    prompt_ids: List[int],
+    args: argparse.Namespace,
+) -> tuple[str, Any, Optional[SpeculativeStats]]:
+    _reset_peak_memory()
+    generated_ids: List[int] = []
+    printed_len = 0
+    last_step: Any = None
+    mtp_stats: Optional[SpeculativeStats] = None
+
+    if drafter is not None:
+        mtp_stats = SpeculativeStats()
+        gen_iter = speculative_stream_generate(
+            model,
+            drafter,
+            prompt_ids,
+            max_tokens=args.max_tokens,
+            num_draft_tokens=args.mtp_steps,
+            temp=args.temp,
+            top_p=args.top_p,
+            top_k=args.top_k,
+            eos_token_ids=eos_ids,
+            shortlist_size=args.mtp_shortlist,
+            dynamic_mode=args.mtp_dynamic,
+            conf_threshold=args.mtp_conf_thresh,
+            k_min=args.mtp_k_min,
+            k_max=args.mtp_k_max,
+            stats_out=mtp_stats,
+        )
+    else:
+        gen_iter = stream_generate_tokens(
+            model,
+            prompt_ids,
+            max_tokens=args.max_tokens,
+            temp=args.temp,
+            top_p=args.top_p,
+            top_k=args.top_k,
+            eos_token_ids=eos_ids,
+        )
+
+    for step in gen_iter:
+        last_step = step
+        if step.token in eos_ids:
+            break
+        generated_ids.append(int(step.token))
+        decoded = tokenizer.decode(generated_ids, skip_special_tokens=True)
+        safe = decoded.rstrip("\ufffd")
+        if len(safe) > printed_len:
+            sys.stdout.write(safe[printed_len:])
+            sys.stdout.flush()
+            printed_len = len(safe)
+
+    final_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
+    if len(final_text) > printed_len:
+        sys.stdout.write(final_text[printed_len:])
+        sys.stdout.flush()
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    return final_text, last_step, mtp_stats
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    model, drafter, tokenizer, eos_ids, _, _ = load_model_and_tokenizer(
+        args.model,
+        use_mtp=args.use_mtp,
+        mtp_model=args.mtp_model,
+        verbose=True,
+    )
+    served_name = args.served_model_name or str(args.model)
+    engine = CoastlineEngine(
+        model,
+        tokenizer,
+        eos_ids,
+        model_id=served_name,
+        drafter=drafter,
+        mtp_steps=args.mtp_steps,
+        mtp_shortlist=args.mtp_shortlist,
+        mtp_dynamic=args.mtp_dynamic,
+        mtp_conf_thresh=args.mtp_conf_thresh,
+        mtp_k_min=args.mtp_k_min,
+        mtp_k_max=args.mtp_k_max,
+        default_max_tokens=args.default_max_tokens,
+    )
+    print(
+        f"[Coastline Server] Serving {served_name} on http://{args.host}:{args.port}/v1 "
+        f"(MTP={'on' if drafter is not None else 'off'}, active RAM={_get_active_gb():.2f} GB)"
+    )
+    run_server(engine, host=args.host, port=args.port)
+    return 0
+
+
+def _cmd_chat(args: argparse.Namespace) -> int:
+    mx.random.seed(int(args.seed))
+    model, drafter, tokenizer, eos_ids, _, _ = load_model_and_tokenizer(
+        args.model,
+        use_mtp=args.use_mtp,
+        mtp_model=args.mtp_model,
+        verbose=True,
+    )
+
+    def _encode_messages(msgs: List[Dict[str, str]]) -> List[int]:
+        if (not args.no_chat_template) and hasattr(tokenizer, "apply_chat_template"):
+            text = tokenizer.apply_chat_template(
+                msgs, tokenize=False, add_generation_prompt=True
+            )
+        else:
+            text = msgs[-1]["content"]
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    if args.prompt is not None:
+        msgs: List[Dict[str, str]] = []
+        if args.system:
+            msgs.append({"role": "system", "content": args.system})
+        msgs.append({"role": "user", "content": args.prompt})
+        pids = _encode_messages(msgs)
+        print("=" * 72)
+        _, last_step, mtp_stats = _stream_single_turn(
+            model, drafter, tokenizer, eos_ids, pids, args
+        )
+        print("=" * 72)
+        if last_step is not None:
+            extra = ""
+            if mtp_stats is not None:
+                extra = (
+                    f" | MTP: {mtp_stats.mean_accepted_per_cycle:.2f} tok/cyc "
+                    f"({mtp_stats.acceptance_rate_pct:.1f}% acc)"
+                )
+            print(
+                f"Prompt: {last_step.prompt_tokens} tok ({last_step.prompt_tps:.2f} tok/s) | "
+                f"Gen: {last_step.generation_tokens} tok ({last_step.generation_tps:.2f} tok/s){extra} | "
+                f"Active/Peak RAM: {_get_active_gb():.2f}/{last_step.peak_memory_gb:.2f} GB"
+            )
+        return 0
+
+    # Interactive multi-turn terminal REPL
+    history: List[Dict[str, str]] = []
+    if args.system:
+        history.append({"role": "system", "content": args.system})
+    print("Coastline interactive chat (type 'exit' or Ctrl-D to quit, '/clear' to reset).")
+    while True:
+        try:
+            user_input = input("\n>>> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not user_input:
+            continue
+        if user_input.lower() in ("exit", "quit"):
+            break
+        if user_input == "/clear":
+            history = [{"role": "system", "content": args.system}] if args.system else []
+            print("[History cleared]")
+            continue
+
+        history.append({"role": "user", "content": user_input})
+        pids = _encode_messages(history)
+        reply, last_step, _ = _stream_single_turn(model, drafter, tokenizer, eos_ids, pids, args)
+        history.append({"role": "assistant", "content": reply})
+        if last_step is not None:
+            print(
+                f"[{last_step.generation_tokens} tok | {last_step.generation_tps:.2f} tok/s | "
+                f"RAM {_get_active_gb():.2f} GB]"
+            )
+    return 0
+
+
+_BENCH_PROMPTS: Dict[str, str] = {
+    "code": (
+        "Write a complete, well-structured Python implementation of an LRU Cache using a "
+        "doubly linked list and hash map with O(1) get and put operations, type annotations, "
+        "and a small self-test suite."
+    ),
+    "math": (
+        "Solve step by step and verify your answer: A bakery makes 14 trays of 24 croissants "
+        "each morning. On Monday it sells 5/8 of the croissants at $3.50 each and donates the "
+        "remainder. On Tuesday it bakes 25% more croissants and sells 3/4 of them at $3.20 each. "
+        "What is the total revenue across Monday and Tuesday, and how many croissants were donated?"
+    ),
+    "prose": (
+        "Explain how memory bandwidth, cache hierarchy, and speculative decoding interact on "
+        "unified-memory laptop GPUs during large language model inference in clear technical prose."
+    ),
+}
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    model, drafter, tokenizer, eos_ids, manifest, _ = load_model_and_tokenizer(
+        args.model,
+        use_mtp=args.use_mtp,
+        mtp_model=args.mtp_model,
+        verbose=True,
+    )
+
+    # Warmup compile all Metal pipelines
+    print("[Bench] Warming up Apple Silicon Metal pipelines...")
+    warm_ids = mx.arange(1, 17, dtype=mx.int32)
+    for _ in stream_generate_tokens(model, warm_ids, max_tokens=4, temp=0.0):
+        pass
+    if drafter is not None:
+        for _ in speculative_stream_generate(
+            model,
+            drafter,
+            warm_ids,
+            max_tokens=args.mtp_steps + 2,
+            num_draft_tokens=args.mtp_steps,
+            temp=0.0,
+            shortlist_size=args.mtp_shortlist,
+            dynamic_mode=args.mtp_dynamic,
+            conf_threshold=args.mtp_conf_thresh,
+            k_min=args.mtp_k_min,
+            k_max=args.mtp_k_max,
+        ):
+            pass
+    mx.synchronize()
+    mx.clear_cache()
+    _reset_peak_memory()
+
+    # 1. Prompt processing benchmark (pp512)
+    pp_len = int(args.pp_len)
+    prompt_ids = mx.array(
+        [(i * 131 + 17) % model.config.vocab_size for i in range(pp_len)], dtype=mx.int32
+    )
+    cache = model.make_cache()
+    t0 = time.perf_counter()
+    logits = model(prompt_ids[None, :], cache=cache, last_only=True)
+    first_tok = sample_next_token(logits[:, -1, :], temp=0.0)
+    mx.eval(first_tok, [c.state for c in cache])
+    mx.synchronize()
+    pp_sec = max(time.perf_counter() - t0, 1e-9)
+    pp_tps = float(pp_len) / pp_sec
+    del cache, logits, first_tok
+    mx.clear_cache()
+
+    # 2. Decode benchmark (tg128 across Code, Math, Prose)
+    tg_len = int(args.tg_len)
+    domain_results: Dict[str, Any] = {}
+    tps_vals: List[float] = []
+
+    for dom, txt in _BENCH_PROMPTS.items():
+        if hasattr(tokenizer, "apply_chat_template"):
+            fmt = tokenizer.apply_chat_template(
+                [{"role": "user", "content": txt}], tokenize=False, add_generation_prompt=True
+            )
+        else:
+            fmt = txt
+        pids = tokenizer.encode(fmt, add_special_tokens=False)
+        mx.clear_cache()
+        _reset_peak_memory()
+
+        if drafter is not None:
+            stats = SpeculativeStats()
+            for st in speculative_stream_generate(
+                model,
+                drafter,
+                pids,
+                max_tokens=tg_len,
+                num_draft_tokens=args.mtp_steps,
+                temp=0.0,
+                eos_token_ids=eos_ids,
+                shortlist_size=args.mtp_shortlist,
+                dynamic_mode=args.mtp_dynamic,
+                conf_threshold=args.mtp_conf_thresh,
+                k_min=args.mtp_k_min,
+                k_max=args.mtp_k_max,
+                stats_out=stats,
+            ):
+                if st.token in eos_ids:
+                    break
+            mx.synchronize()
+            d = stats.to_dict()
+            domain_results[dom] = {
+                "generation_tps": d["generation_tps"],
+                "mean_emitted_per_cycle": d["mean_emitted_per_cycle"],
+                "acceptance_rate_pct": d["acceptance_rate_pct"],
+                "active_memory_gb": d["active_memory_gb"],
+                "peak_memory_gb": d["peak_memory_gb"],
+            }
+            tps_vals.append(d["generation_tps"])
+        else:
+            last_st = None
+            for st in stream_generate_tokens(
+                model, pids, max_tokens=tg_len, temp=0.0, eos_token_ids=eos_ids
+            ):
+                last_st = st
+                if st.token in eos_ids:
+                    break
+            mx.synchronize()
+            tps = round(last_st.generation_tps if last_st is not None else 0.0, 2)
+            domain_results[dom] = {
+                "generation_tps": tps,
+                "active_memory_gb": round(_get_active_gb(), 3),
+                "peak_memory_gb": round(_get_peak_gb(), 3),
+            }
+            tps_vals.append(tps)
+
+    mean_tps = round(sum(tps_vals) / max(len(tps_vals), 1), 2)
+    payload_gb = int(manifest.get("audit", {}).get("total_bytes", 5_940_824_064)) / 1e9
+    active_gb = round(_get_active_gb(), 3)
+    peak_gb = round(_get_peak_gb(), 3)
+
+    summary = {
+        "model": str(args.model),
+        "mtp_enabled": drafter is not None,
+        "mtp_steps": args.mtp_steps if drafter is not None else 0,
+        "mtp_shortlist": args.mtp_shortlist if drafter is not None else 0,
+        "mtp_dynamic": args.mtp_dynamic if drafter is not None else "none",
+        "pp_len": pp_len,
+        "pp_tps": round(pp_tps, 2),
+        "tg_len": tg_len,
+        "mean_tg_tps": mean_tps,
+        "domains": domain_results,
+        "model_payload_gb": round(payload_gb, 4),
+        "active_memory_gb": active_gb,
+        "peak_memory_gb": peak_gb,
+    }
+
+    print("=" * 72)
+    mode_desc = (
+        f"MTP(K={args.mtp_steps}, S={args.mtp_shortlist}, {args.mtp_dynamic})"
+        if drafter is not None
+        else "Standalone (no MTP)"
+    )
+    print(f"Coastline MLX Benchmark — {mode_desc}")
+    print(f"  Prompt Processing (pp{pp_len}): {summary['pp_tps']:8.2f} tok/s  ({pp_sec:.3f}s)")
+    for dom, d in domain_results.items():
+        extra = (
+            f"  (emit={d['mean_emitted_per_cycle']:.2f}/cyc, acc={d['acceptance_rate_pct']:.1f}%)"
+            if "mean_emitted_per_cycle" in d
+            else ""
+        )
+        print(f"  Decode tg{tg_len} [{dom:5s}]       : {d['generation_tps']:8.2f} tok/s{extra}")
+    print(f"  3-Domain Mean (tg{tg_len})     : {mean_tps:8.2f} tok/s")
+    print(f"  Active / Peak Metal RAM   : {active_gb:6.3f} / {peak_gb:.3f} GB")
+    print("=" * 72)
+
+    if args.json_out:
+        out_p = Path(args.json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "serve":
+        return _cmd_serve(args)
+    if args.command == "chat":
+        return _cmd_chat(args)
+    if args.command == "bench":
+        return _cmd_bench(args)
+    parser.error(f"Unknown command: {args.command}")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

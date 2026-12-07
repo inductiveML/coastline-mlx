@@ -1,0 +1,1442 @@
+"""Native Qwen3.8-27B Multi-Token Prediction (MTP-4bit) Drafter & Lossless Speculative Decoding.
+
+Loads `mlx-community/Qwen3.8-27B-MTP-4bit` (`model_type: qwen3_5_mtp`, MLX affine 4-bit,
+group_size=64, ~258 MB) and pairs it directly with `CoastlineQwen38Model` (`Coastline-Qwen3.8-27B-1.77bit`)
+using exact O(1) Gated DeltaNet state-snapshot rollback and zero-spill Quarter-Tile Small-B
+target verification.
+
+Verified `qwen3_5_mtp` forward contract (audited empirically against `Coastline-Qwen3.8-27B-1.77bit`):
+  - Hidden tap point: post-final-`RMSNorm` (`CoastlineQwen38Model.forward_hidden` output).
+  - Norm convention: all 7 MTP RMSNorm weights in `Qwen3.8-27B-MTP-4bit` already have `+1.0`
+    folded in (standard `nn.RMSNorm`, NOT `1 + w`).
+  - `fc` input concatenation order: `[pre_fc_norm_embedding(emb), pre_fc_norm_hidden(hidden)]`.
+  - Final MTP norm (`self.norm`) wraps the decoder layer output before `target.lm_head` AND
+    feeds into subsequent multi-step draft iterations (`k = 1..K-1`).
+  - Shared `embed_tokens` and `lm_head`: supplied at runtime by `CoastlineQwen38Model`.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx_lm.models.cache import KVCache
+
+from coastline_mlx.kernels.gemv import shortlist_argmax_and_confidence
+from coastline_mlx.model import (
+    CoastlineQwen38Model,
+    rollback_hybrid_cache,
+)
+
+# Qwen3.8-27B (248,320 vocab -> 15,520 tiles) mandatory special/EOS/think tiles:
+#   tile 15502: 248032..248047 (<|endoftext|>=248044, <|im_start|>=248045, <|im_end|>=248046)
+#   tile 15503: 248048..248063 (pad/vision/fim control tokens)
+#   tile 15504: 248064..248079 (<think>=248068, </think>=248069)
+DEFAULT_MANDATORY_SPECIAL_TILES: Tuple[int, ...] = (15502, 15503, 15504)
+
+
+def build_draft_shortlist_tiles(
+    prompt_ids: Sequence[int] | mx.array,
+    vocab_size: int,
+    *,
+    base_size: int = 32768,
+    extra_special_ids: Optional[Sequence[int] | Set[int]] = None,
+    extra_token_ids: Optional[Sequence[int] | Set[int]] = None,
+) -> mx.array:
+    """Build sorted unique `uint32[M_active]` 16-row tile IDs for zero-RAM draft shortlist.
+
+    Combines:
+      1. Base frequent BPE tiles `0 .. min(base_size, vocab_size) // 16 - 1`,
+      2. Mandatory special/EOS tiles (`[15502, 15503, 15504]` for Qwen3.8 + `extra_special_ids`),
+      3. Prompt-local and optional rolling emitted token tiles (`tid // 16`).
+    Runs on CPU in `< 10 us` and allocates `< 16 KB` on GPU (`0 MB` extra weight RAM).
+    """
+    max_tiles = int(vocab_size) // 16
+    if max_tiles <= 0:
+        raise ValueError(f"vocab_size must be >= 16, got {vocab_size}")
+    n_base = min(max(int(base_size) // 16, 1), max_tiles)
+
+    extra_tiles: Set[int] = set()
+    for st in DEFAULT_MANDATORY_SPECIAL_TILES:
+        if n_base <= st < max_tiles:
+            extra_tiles.add(st)
+
+    if extra_special_ids is not None:
+        for tid in extra_special_ids:
+            mt = int(tid) // 16
+            if n_base <= mt < max_tiles:
+                extra_tiles.add(mt)
+
+    if isinstance(prompt_ids, mx.array):
+        p_list: Sequence[int] = prompt_ids.reshape(-1).tolist()
+    else:
+        p_list = prompt_ids
+    for tid in p_list:
+        mt = int(tid) // 16
+        if n_base <= mt < max_tiles:
+            extra_tiles.add(mt)
+
+    if extra_token_ids is not None:
+        for tid in extra_token_ids:
+            mt = int(tid) // 16
+            if n_base <= mt < max_tiles:
+                extra_tiles.add(mt)
+
+    tile_list = list(range(n_base))
+    if extra_tiles:
+        tile_list.extend(sorted(extra_tiles))
+    return mx.array(tile_list, dtype=mx.uint32)
+
+
+def shortlist_tiles_to_row_ids(tile_ids: mx.array) -> mx.array:
+    """Expand sorted unique `uint32[M_active]` tile IDs to `uint32[M_active * 16]` vocab row IDs."""
+    tids = tile_ids.reshape(-1).astype(mx.uint32)
+    offsets = mx.arange(16, dtype=mx.uint32)
+    return (tids[:, None] * mx.array(16, dtype=mx.uint32) + offsets[None, :]).reshape(-1)
+
+
+def exact_shortlist_rejection_step(
+    p_target: mx.array,
+    q_shortlist: mx.array,
+    shortlist_row_ids: mx.array,
+    draft_token: int,
+    draft_slot_idx: int,
+    u: float,
+) -> Tuple[bool, Optional[mx.array]]:
+    """Exact Leviathan/Chen rejection step for draft shortlist (`q(x) = 0` outside shortlist).
+
+    Returns `(accepted, residual_probs)`. When rejected, `residual_probs` is the normalized
+    full-vocabulary residual distribution `(p_target - q_full)_+ / Z` over all `V` tokens,
+    guaranteeing exact marginal `P(X = x) = p_target(x)` even for out-of-shortlist tokens.
+    """
+    pt_d = float(p_target[int(draft_token)].item())
+    pd_d = float(q_shortlist[int(draft_slot_idx)].item())
+    accept_prob = min(1.0, pt_d / max(pd_d, 1e-30))
+    if float(u) < accept_prob:
+        return True, None
+
+    q_full = mx.zeros(p_target.shape, dtype=mx.float32)
+    q_full[shortlist_row_ids] = q_shortlist.astype(mx.float32)
+    residual = mx.maximum(p_target.astype(mx.float32) - q_full, 0.0)
+    res_sum = float(mx.sum(residual).item())
+    if res_sum > 1e-12:
+        return False, residual / res_sum
+    return False, p_target.astype(mx.float32)
+
+
+# ==============================================================================
+# 1. Sampling & Exact Rejection Sampling Helpers
+# ==============================================================================
+
+
+def _compute_filtered_probs(
+    logits_1d: mx.array,
+    *,
+    temp: float,
+    top_p: float = 0.95,
+    top_k: int = 20,
+) -> mx.array:
+    """Compute exact FP32 probability vector after temperature, top-k, and top-p filtering."""
+    scaled = logits_1d.astype(mx.float32) / float(temp)
+    vocab_size = int(scaled.shape[-1])
+
+    if top_k > 0 and top_k < vocab_size:
+        kth_vals = mx.topk(scaled, k=top_k)
+        min_k = mx.min(kth_vals)
+        scaled = mx.where(scaled >= min_k, scaled, mx.array(-float("inf"), dtype=mx.float32))
+
+    probs = mx.softmax(scaled, axis=-1)
+
+    if 0.0 < top_p < 1.0:
+        sorted_idx = mx.argsort(probs)
+        sorted_probs = probs[sorted_idx]
+        cum_probs = mx.cumsum(sorted_probs, axis=-1)
+        keep_sorted = cum_probs > (1.0 - float(top_p))
+        keep_sorted = mx.concatenate([keep_sorted[:-1], mx.array([True])])
+        filtered_sorted = mx.where(keep_sorted, sorted_probs, 0.0)
+        # Scatter back to original vocabulary positions via inverse permutation
+        inv_idx = mx.argsort(sorted_idx)
+        probs = filtered_sorted[inv_idx]
+        probs = probs / mx.maximum(mx.sum(probs), mx.array(1e-30, dtype=mx.float32))
+
+    return probs
+
+
+def _sample_from_probs(probs: mx.array) -> int:
+    log_p = mx.log(mx.maximum(probs, mx.array(1e-30, dtype=mx.float32)))
+    tok = mx.random.categorical(log_p)
+    mx.eval(tok)
+    return int(tok.item())
+
+
+# ==============================================================================
+# 2. Native Qwen3.8-27B MTP-4bit Drafter Module (`qwen3_5_mtp`)
+# ==============================================================================
+
+
+class _MTPAttention(nn.Module):
+    """Single full gated-attention block matching `layers.0.self_attn` of `qwen3_5_mtp`."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        rotary_dim: int,
+        rope_theta: float,
+        rms_norm_eps: float,
+        *,
+        quant_bits: Optional[int] = 4,
+        quant_group_size: int = 64,
+        quant_mode: str = "affine",
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.num_heads = int(num_heads)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.rotary_dim = int(rotary_dim)
+        self.rope_theta = float(rope_theta)
+        self.scale = self.head_dim ** -0.5
+
+        def _lin(in_dim: int, out_dim: int) -> nn.Module:
+            if quant_bits is not None:
+                return nn.QuantizedLinear(
+                    in_dim,
+                    out_dim,
+                    bias=False,
+                    group_size=quant_group_size,
+                    bits=quant_bits,
+                    mode=quant_mode,
+                )
+            return nn.Linear(in_dim, out_dim, bias=False)
+
+        self.q_proj = _lin(self.hidden_size, self.num_heads * self.head_dim * 2)
+        self.k_proj = _lin(self.hidden_size, self.num_kv_heads * self.head_dim)
+        self.v_proj = _lin(self.hidden_size, self.num_kv_heads * self.head_dim)
+        self.o_proj = _lin(self.num_heads * self.head_dim, self.hidden_size)
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=rms_norm_eps)
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=rms_norm_eps)
+
+    def __call__(self, x: mx.array, cache: Optional[KVCache] = None) -> mx.array:
+        B, L, _ = x.shape
+        q_out = self.q_proj(x)
+        queries, gate = mx.split(
+            q_out.reshape(B, L, self.num_heads, self.head_dim * 2),
+            2,
+            axis=-1,
+        )
+        gate = gate.reshape(B, L, self.num_heads * self.head_dim)
+        keys = self.k_proj(x).reshape(B, L, self.num_kv_heads, self.head_dim)
+        values = self.v_proj(x).reshape(B, L, self.num_kv_heads, self.head_dim)
+
+        queries = self.q_norm(queries).transpose(0, 2, 1, 3)
+        keys = self.k_norm(keys).transpose(0, 2, 1, 3)
+        values = values.transpose(0, 2, 1, 3)
+
+        offset = cache.offset if cache is not None else 0
+        queries = mx.fast.rope(
+            queries,
+            dims=self.rotary_dim,
+            traditional=False,
+            base=self.rope_theta,
+            scale=1.0,
+            offset=offset,
+        )
+        keys = mx.fast.rope(
+            keys,
+            dims=self.rotary_dim,
+            traditional=False,
+            base=self.rope_theta,
+            scale=1.0,
+            offset=offset,
+        )
+
+        if cache is not None:
+            keys, values = cache.update_and_fetch(keys, values)
+
+        mask = "causal" if L > 1 else None
+        attn = mx.fast.scaled_dot_product_attention(
+            queries, keys, values, scale=self.scale, mask=mask
+        )
+        attn = attn.transpose(0, 2, 1, 3).reshape(B, L, self.num_heads * self.head_dim)
+        attn = attn * mx.sigmoid(gate)
+        return self.o_proj(attn)
+
+
+class _MTPMLP(nn.Module):
+    """Single SwiGLU MLP block matching `layers.0.mlp` of `qwen3_5_mtp`."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        *,
+        quant_bits: Optional[int] = 4,
+        quant_group_size: int = 64,
+        quant_mode: str = "affine",
+    ) -> None:
+        super().__init__()
+
+        def _lin(in_dim: int, out_dim: int) -> nn.Module:
+            if quant_bits is not None:
+                return nn.QuantizedLinear(
+                    in_dim,
+                    out_dim,
+                    bias=False,
+                    group_size=quant_group_size,
+                    bits=quant_bits,
+                    mode=quant_mode,
+                )
+            return nn.Linear(in_dim, out_dim, bias=False)
+
+        self.gate_proj = _lin(hidden_size, intermediate_size)
+        self.up_proj = _lin(hidden_size, intermediate_size)
+        self.down_proj = _lin(intermediate_size, hidden_size)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class _MTPDecoderLayer(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        rotary_dim: int,
+        rope_theta: float,
+        rms_norm_eps: float,
+        *,
+        quant_bits: Optional[int] = 4,
+        quant_group_size: int = 64,
+        quant_mode: str = "affine",
+    ) -> None:
+        super().__init__()
+        self.input_layernorm = nn.RMSNorm(hidden_size, eps=rms_norm_eps)
+        self.post_attention_layernorm = nn.RMSNorm(hidden_size, eps=rms_norm_eps)
+        self.self_attn = _MTPAttention(
+            hidden_size=hidden_size,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            rotary_dim=rotary_dim,
+            rope_theta=rope_theta,
+            rms_norm_eps=rms_norm_eps,
+            quant_bits=quant_bits,
+            quant_group_size=quant_group_size,
+            quant_mode=quant_mode,
+        )
+        self.mlp = _MTPMLP(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            quant_bits=quant_bits,
+            quant_group_size=quant_group_size,
+            quant_mode=quant_mode,
+        )
+
+    def __call__(self, x: mx.array, cache: Optional[KVCache] = None) -> mx.array:
+        h = x + self.self_attn(self.input_layernorm(x), cache=cache)
+        return h + self.mlp(self.post_attention_layernorm(h))
+
+
+class CoastlineMTPDrafter(nn.Module):
+    """Native `Qwen3.8-27B` Multi-Token Prediction (`qwen3_5_mtp`) 4-bit drafter.
+
+    Shares `embed_tokens` and `lm_head` with `CoastlineQwen38Model` at runtime.
+    Total parameter footprint in MLX 4-bit: `~258 MB`.
+    """
+
+    def __init__(self, config: Dict[str, Any]) -> None:
+        super().__init__()
+        self.config = config
+        tc = config.get("text_config", config)
+        qcfg = config.get("quantization") or config.get("quantization_config")
+
+        self.hidden_size = int(tc["hidden_size"])
+        self.intermediate_size = int(tc["intermediate_size"])
+        self.num_heads = int(tc["num_attention_heads"])
+        self.num_kv_heads = int(tc["num_key_value_heads"])
+        self.head_dim = int(tc["head_dim"])
+        rope_p = tc.get("rope_parameters") or {}
+        partial_rotary = float(
+            rope_p.get("partial_rotary_factor", tc.get("partial_rotary_factor", 0.25))
+        )
+        self.rotary_dim = int(round(self.head_dim * partial_rotary))
+        self.rope_theta = float(rope_p.get("rope_theta", tc.get("rope_theta", 10_000_000.0)))
+        self.rms_norm_eps = float(tc.get("rms_norm_eps", 1e-6))
+        self.num_mtp_layers = int(tc.get("mtp_num_hidden_layers", 1))
+        self.default_block_size = int(config.get("block_size", 3))
+
+        quant_bits = int(qcfg["bits"]) if qcfg is not None else None
+        quant_gs = int(qcfg.get("group_size", 64)) if qcfg is not None else 64
+        quant_mode = str(qcfg.get("mode", "affine")) if qcfg is not None else "affine"
+
+        self.pre_fc_norm_embedding = nn.RMSNorm(self.hidden_size, eps=self.rms_norm_eps)
+        self.pre_fc_norm_hidden = nn.RMSNorm(self.hidden_size, eps=self.rms_norm_eps)
+        if quant_bits is not None:
+            self.fc: nn.Module = nn.QuantizedLinear(
+                self.hidden_size * 2,
+                self.hidden_size,
+                bias=False,
+                group_size=quant_gs,
+                bits=quant_bits,
+                mode=quant_mode,
+            )
+        else:
+            self.fc = nn.Linear(self.hidden_size * 2, self.hidden_size, bias=False)
+
+        self.layers: List[_MTPDecoderLayer] = [
+            _MTPDecoderLayer(
+                hidden_size=self.hidden_size,
+                intermediate_size=self.intermediate_size,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                rotary_dim=self.rotary_dim,
+                rope_theta=self.rope_theta,
+                rms_norm_eps=self.rms_norm_eps,
+                quant_bits=quant_bits,
+                quant_group_size=quant_gs,
+                quant_mode=quant_mode,
+            )
+            for _ in range(self.num_mtp_layers)
+        ]
+        self.norm = nn.RMSNorm(self.hidden_size, eps=self.rms_norm_eps)
+
+    def make_cache(self) -> List[KVCache]:
+        """Return per-MTP-layer `KVCache` list (length 1 for `Qwen3.8-27B-MTP`)."""
+        return [KVCache() for _ in range(self.num_mtp_layers)]
+
+    def step_hidden(
+        self,
+        emb: mx.array,
+        hidden: mx.array,
+        cache: List[KVCache],
+    ) -> mx.array:
+        """Advance MTP module on `(emb, hidden)` `[B, L, H]` and return post-`norm` hidden `[B, L, H]`."""
+        x = self.fc(
+            mx.concatenate(
+                [self.pre_fc_norm_embedding(emb), self.pre_fc_norm_hidden(hidden)],
+                axis=-1,
+            )
+        )
+        for layer, c in zip(self.layers, cache):
+            x = layer(x, cache=c)
+        return self.norm(x)
+
+    def prefill(
+        self,
+        target_model: CoastlineQwen38Model,
+        prompt_ids_1d: mx.array,
+        target_hidden: mx.array,
+        cache: List[KVCache],
+    ) -> None:
+        """Prefill MTP KV cache on `(emb(prompt[1:]), target_hidden[:, :-1, :])`.
+
+        Establishes the exact speculative invariant: after prefill on `P` prompt tokens,
+        `mtp_cache[i].offset == P - 1`, aligned with `last_hidden = target_hidden[:, -1:, :]`
+        (position `P - 1`) and `last_token = first_gen_tok` (position `P`).
+        """
+        total_p = int(prompt_ids_1d.shape[0])
+        if total_p <= 1:
+            return
+        emb_next = target_model.embed_tokens(prompt_ids_1d[1:][None, :])
+        _ = self.step_hidden(emb_next, target_hidden[:, :-1, :], cache)
+
+    def sync_accepted(
+        self,
+        target_model: CoastlineQwen38Model,
+        accepted_draft_tokens: Sequence[int],
+        accepted_target_hiddens: mx.array,
+        cache: List[KVCache],
+    ) -> None:
+        """Synchronize MTP KV cache with `n_accepted` newly verified exact target hidden states.
+
+        Note: position `pos` (from the prior accepted `last_hidden` and `last_token`) was
+        ALREADY populated with exact target hidden states during draft step `k = 0`.
+        This feeds positions `pos + 1 .. pos + n_accepted` using exact target hiddens
+        `accepted_target_hiddens[:, :n_accepted, :]` paired with `accepted_draft_tokens[:n_accepted]`.
+        """
+        n_acc = len(accepted_draft_tokens)
+        if n_acc <= 0:
+            return
+        tok_arr = mx.array(list(accepted_draft_tokens), dtype=mx.int32)[None, :]
+        emb = target_model.embed_tokens(tok_arr)
+        _ = self.step_hidden(emb, accepted_target_hiddens[:, :n_acc, :], cache)
+
+    def draft(
+        self,
+        target_model: CoastlineQwen38Model,
+        last_hidden: mx.array,
+        last_token: int | mx.array,
+        cache: List[KVCache],
+        *,
+        num_draft_tokens: int = 5,
+        temp: float = 0.0,
+        top_p: float = 0.95,
+        top_k: int = 20,
+        variant: str = "auto",
+        profile_steps: bool = False,
+        shortlist_tiles: Optional[mx.array] = None,
+        shortlist_tiles_list: Optional[List[int]] = None,
+        dynamic_mode: str = "fixed",
+        conf_threshold: float = 0.45,
+        k_min: int = 2,
+    ) -> "DraftResult":
+        """Autoregressively draft up to `K = num_draft_tokens` speculative tokens.
+
+        Supports:
+          - Zero-RAM draft-only vocab shortlist (`shortlist_tiles`) indexing directly into
+            `target_model.lm_head`'s existing `2.00 bpw u4` weights (0 MB extra weight RAM).
+          - `dynamic_mode`:
+              * `"fixed"`: zero-sync GPU-pipelined fixed `K` steps.
+              * `"two_stage"`: draft `k_min` steps zero-sync, 1 sync on `min(top1_prob)`;
+                if `>= conf_threshold`, draft remaining `K - k_min` steps zero-sync, else stop.
+              * `"per_step"`: draft `k_min` steps zero-sync, then check `top1_prob` per step
+                and exit early whenever `< conf_threshold`.
+
+        Leaves `cache[i].offset` advanced by EXACTLY `+1` (keeping the exact KV entry from
+        step `k = 0`, which used exact `last_hidden` and `last_token`, and trimming the
+        `actual_k - 1` approximate speculative KV entries from steps `k = 1..actual_k-1`).
+        """
+        K = int(num_draft_tokens)
+        assert K >= 1, f"num_draft_tokens must be >= 1, got {K}"
+        if dynamic_mode not in ("fixed", "two_stage", "per_step"):
+            raise ValueError(
+                f"Unsupported dynamic_mode={dynamic_mode!r}; expected 'fixed', 'two_stage', or 'per_step'"
+            )
+        eff_k_min = min(max(int(k_min), 1), K)
+        use_shortlist = shortlist_tiles is not None
+
+        t_draft_start = time.perf_counter()
+        mtp_layer_sec = 0.0
+        lm_head_sec = 0.0
+        sync_sec = 0.0
+
+        draft_tokens: List[int] = []
+        draft_tok_arrs: List[mx.array] = []
+        draft_probs: Optional[List[mx.array]] = [] if temp > 0.0 else None
+        draft_slot_indices: Optional[List[int]] = [] if (temp > 0.0 and use_shortlist) else None
+        conf_prob_arrs: List[mx.array] = []
+        conf_prob_vals: List[float] = []
+
+        if use_shortlist and temp > 0.0 and shortlist_tiles_list is None:
+            assert shortlist_tiles is not None
+            shortlist_tiles_list = [int(x) for x in shortlist_tiles.tolist()]
+
+        cur_h = last_hidden  # [1, 1, H]
+        cur_tok_arr = (
+            last_token.reshape(1, 1).astype(mx.int32)
+            if isinstance(last_token, mx.array)
+            else mx.array([[int(last_token)]], dtype=mx.int32)
+        )
+
+        # Fast path for greedy without per-step profiling: keep token IDs strictly on GPU across
+        # all drafted steps (0 mid-cycle syncs for fixed, 1 sync for two_stage).
+        gpu_pipelined = (temp <= 0.0) and (not profile_steps)
+
+        for k in range(K):
+            if profile_steps:
+                t0 = time.perf_counter()
+            emb = target_model.embed_tokens(cur_tok_arr)
+            h_next = self.step_hidden(emb, cur_h, cache)
+            if profile_steps:
+                mx.eval(h_next)
+                mx.synchronize()
+                t1 = time.perf_counter()
+                mtp_layer_sec += t1 - t0
+
+            if gpu_pipelined:
+                need_conf = (dynamic_mode == "per_step" and k < K - 1) or (
+                    dynamic_mode == "two_stage" and k < eff_k_min and eff_k_min < K
+                )
+                if use_shortlist:
+                    assert shortlist_tiles is not None
+                    sl_logits = target_model.lm_head.forward_shortlist(h_next, shortlist_tiles)
+                    next_tok_1d, conf_k = shortlist_argmax_and_confidence(
+                        sl_logits, shortlist_tiles, compute_conf=need_conf
+                    )
+                    next_tok_arr = next_tok_1d.reshape(1, 1)
+                    if need_conf:
+                        conf_prob_arrs.append(conf_k[2])
+                else:
+                    logits = target_model.lm_head(h_next, variant=variant)
+                    lg_1d = logits[0, 0]
+                    next_tok_arr = mx.argmax(lg_1d, axis=-1).astype(mx.int32).reshape(1, 1)
+                    if need_conf:
+                        lg_f = lg_1d.astype(mx.float32)
+                        max_lg = mx.max(lg_f)
+                        prob_k = 1.0 / mx.maximum(mx.sum(mx.exp(lg_f - max_lg)), mx.array(1e-30, dtype=mx.float32))
+                        conf_prob_arrs.append(prob_k)
+
+                draft_tok_arrs.append(next_tok_arr)
+                cur_h = h_next
+                cur_tok_arr = next_tok_arr
+
+                if dynamic_mode == "two_stage" and k == eff_k_min - 1 and eff_k_min < K:
+                    t_s0 = time.perf_counter()
+                    min_p = mx.min(mx.stack(conf_prob_arrs))
+                    mx.eval(min_p, cur_h, cur_tok_arr)
+                    min_p_val = float(min_p.item())
+                    sync_sec += time.perf_counter() - t_s0
+                    if min_p_val < float(conf_threshold):
+                        break
+                elif dynamic_mode == "per_step" and k >= eff_k_min - 1 and k < K - 1:
+                    t_s0 = time.perf_counter()
+                    chk_p = mx.min(mx.stack(conf_prob_arrs)) if k == eff_k_min - 1 else conf_prob_arrs[-1]
+                    mx.eval(chk_p, cur_h, cur_tok_arr)
+                    p_val = float(chk_p.item())
+                    sync_sec += time.perf_counter() - t_s0
+                    if p_val < float(conf_threshold):
+                        break
+            elif temp <= 0.0:
+                if use_shortlist:
+                    assert shortlist_tiles is not None
+                    sl_logits = target_model.lm_head.forward_shortlist(h_next, shortlist_tiles)
+                    next_tok_1d, conf_k = shortlist_argmax_and_confidence(sl_logits, shortlist_tiles)
+                    mx.eval(next_tok_1d, conf_k)
+                    if profile_steps:
+                        mx.synchronize()
+                        lm_head_sec += time.perf_counter() - t1
+                    next_tok = int(next_tok_1d[0].item())
+                    step_prob = float(conf_k[2].item())
+                else:
+                    logits = target_model.lm_head(h_next, variant=variant)
+                    lg_1d = logits[0, 0]
+                    next_tok_arr = mx.argmax(lg_1d, axis=-1).astype(mx.int32)
+                    if dynamic_mode != "fixed":
+                        lg_f = lg_1d.astype(mx.float32)
+                        max_lg = mx.max(lg_f)
+                        prob_k = 1.0 / mx.maximum(mx.sum(mx.exp(lg_f - max_lg)), mx.array(1e-30, dtype=mx.float32))
+                        mx.eval(next_tok_arr, prob_k)
+                        if profile_steps:
+                            mx.synchronize()
+                            lm_head_sec += time.perf_counter() - t1
+                        step_prob = float(prob_k.item())
+                    else:
+                        mx.eval(next_tok_arr)
+                        if profile_steps:
+                            mx.synchronize()
+                            lm_head_sec += time.perf_counter() - t1
+                        step_prob = 1.0
+                    next_tok = int(next_tok_arr.item())
+
+                draft_tokens.append(next_tok)
+                conf_prob_vals.append(step_prob)
+                cur_h = h_next
+                cur_tok_arr = mx.array([[next_tok]], dtype=mx.int32)
+
+                if dynamic_mode == "two_stage" and k == eff_k_min - 1 and eff_k_min < K:
+                    if min(conf_prob_vals) < float(conf_threshold):
+                        break
+                elif dynamic_mode == "per_step" and k >= eff_k_min - 1 and k < K - 1:
+                    chk_val = min(conf_prob_vals) if k == eff_k_min - 1 else step_prob
+                    if chk_val < float(conf_threshold):
+                        break
+            else:
+                if use_shortlist:
+                    assert shortlist_tiles is not None and shortlist_tiles_list is not None
+                    sl_logits = target_model.lm_head.forward_shortlist(h_next, shortlist_tiles)
+                    probs = _compute_filtered_probs(
+                        sl_logits[0, 0], temp=temp, top_p=top_p, top_k=top_k
+                    )
+                    mx.eval(probs)
+                    if profile_steps:
+                        mx.synchronize()
+                        lm_head_sec += time.perf_counter() - t1
+                    assert draft_probs is not None and draft_slot_indices is not None
+                    draft_probs.append(probs)
+                    slot_idx = _sample_from_probs(probs)
+                    draft_slot_indices.append(slot_idx)
+                    next_tok = int(shortlist_tiles_list[slot_idx >> 4]) * 16 + (slot_idx & 15)
+                    step_prob = float(probs[slot_idx].item())
+                else:
+                    logits = target_model.lm_head(h_next, variant=variant)
+                    probs = _compute_filtered_probs(
+                        logits[0, 0], temp=temp, top_p=top_p, top_k=top_k
+                    )
+                    mx.eval(probs)
+                    if profile_steps:
+                        mx.synchronize()
+                        lm_head_sec += time.perf_counter() - t1
+                    assert draft_probs is not None
+                    draft_probs.append(probs)
+                    next_tok = _sample_from_probs(probs)
+                    step_prob = float(probs[next_tok].item())
+
+                draft_tokens.append(next_tok)
+                conf_prob_vals.append(step_prob)
+                cur_h = h_next
+                cur_tok_arr = mx.array([[next_tok]], dtype=mx.int32)
+
+                if dynamic_mode == "two_stage" and k == eff_k_min - 1 and eff_k_min < K:
+                    if min(conf_prob_vals) < float(conf_threshold):
+                        break
+                elif dynamic_mode == "per_step" and k >= eff_k_min - 1 and k < K - 1:
+                    chk_val = min(conf_prob_vals) if k == eff_k_min - 1 else step_prob
+                    if chk_val < float(conf_threshold):
+                        break
+
+        actual_k = len(draft_tok_arrs) if gpu_pipelined else len(draft_tokens)
+
+        # Keep step k=0's exact KV entry; trim steps k=1..actual_k-1 approximate entries
+        if actual_k > 1:
+            for c in cache:
+                c.trim(actual_k - 1)
+
+        draft_tokens_arr: Optional[mx.array] = None
+        if gpu_pipelined:
+            draft_tokens_arr = mx.concatenate(draft_tok_arrs, axis=1)  # [1, actual_k]
+
+        draft_ms = (time.perf_counter() - t_draft_start) * 1000.0
+        return DraftResult(
+            tokens=draft_tokens,
+            tokens_arr=draft_tokens_arr,
+            probs=draft_probs,
+            slot_indices=draft_slot_indices,
+            actual_k=actual_k,
+            draft_ms=draft_ms,
+            mtp_layer_ms=mtp_layer_sec * 1000.0,
+            lm_head_ms=lm_head_sec * 1000.0,
+            sync_ms=sync_sec * 1000.0,
+        )
+
+
+@dataclass
+class DraftResult:
+    tokens: List[int]
+    tokens_arr: Optional[mx.array] = None
+    probs: Optional[List[mx.array]] = None
+    slot_indices: Optional[List[int]] = None
+    actual_k: int = 0
+    draft_ms: float = 0.0
+    mtp_layer_ms: float = 0.0
+    lm_head_ms: float = 0.0
+    sync_ms: float = 0.0
+
+
+def load_coastline_mtp(
+    mtp_path_or_repo: str | Path,
+    *,
+    verbose: bool = True,
+) -> CoastlineMTPDrafter:
+    """Load `CoastlineMTPDrafter` from a local directory or Hugging Face repo ID.
+
+    Automatically handles MLX 4-bit checkpoints (`mlx-community/Qwen3.8-27B-MTP-4bit`) and
+    falls back to local 4-bit quantization (`group_size=64, bits=4`) if given a BF16 MTP repo.
+    """
+    t0 = time.perf_counter()
+    p = Path(mtp_path_or_repo)
+    if not p.is_dir():
+        from huggingface_hub import snapshot_download  # type: ignore
+
+        try:
+            p = Path(snapshot_download(str(mtp_path_or_repo)))
+        except Exception:
+            if "4bit" in str(mtp_path_or_repo):
+                bf16_repo = str(mtp_path_or_repo).replace("4bit", "bf16")
+                p = Path(snapshot_download(bf16_repo))
+            else:
+                raise
+
+    cfg = json.loads((p / "config.json").read_text())
+    has_quant = ("quantization" in cfg) or ("quantization_config" in cfg)
+    drafter = CoastlineMTPDrafter(cfg)
+
+    sf_files = sorted(p.glob("*.safetensors"))
+    if not sf_files:
+        raise FileNotFoundError(f"No .safetensors files found in MTP directory {p}")
+    weights: Dict[str, mx.array] = {}
+    for sf in sf_files:
+        weights.update(mx.load(str(sf)))
+
+    # Handle optional `mtp.` prefix from raw HF exports (split mlx-community repo has no prefix)
+    cleaned: Dict[str, mx.array] = {}
+    for k, v in weights.items():
+        nk = k[4:] if k.startswith("mtp.") else k
+        # If BF16 raw HF weights have zero-centered RMSNorm weights (mean < 0.3), add +1.0
+        if (not has_quant) and nk.endswith("norm.weight") and v.ndim == 1:
+            if float(mx.mean(v.astype(mx.float32)).item()) < 0.35:
+                v = (v.astype(mx.float32) + 1.0).astype(v.dtype)
+        cleaned[nk] = v
+
+    drafter.load_weights(list(cleaned.items()), strict=True)
+    if not has_quant:
+        nn.quantize(drafter, group_size=64, bits=4)
+    mx.eval(drafter.parameters())
+    wall = time.perf_counter() - t0
+    if verbose:
+        qinfo = cfg.get("quantization") or {"bits": 4, "group_size": 64}
+        print(
+            f"[Coastline MTP] Loaded {p.name} ({drafter.num_mtp_layers} layer, "
+            f"{qinfo.get('bits', 4)}-bit gs={qinfo.get('group_size', 64)}) in {wall:.2f}s."
+        )
+    return drafter
+
+
+# ==============================================================================
+# 3. Exact Lossless Speculative Decoding Loop & Telemetry
+# ==============================================================================
+
+
+@dataclass
+class SpeculativeStep:
+    token: int
+    prompt_tokens: int
+    generation_tokens: int
+    prompt_tps: float
+    generation_tps: float
+    peak_memory_gb: float
+    cycle_index: int = 0
+    was_draft_accepted: bool = False
+
+
+@dataclass
+class SpeculativeStats:
+    num_draft_tokens: int = 0
+    dynamic_mode: str = "fixed"
+    shortlist_size: int = 32768
+    shortlist_tiles_count: int = 0
+    prompt_tokens: int = 0
+    generation_tokens: int = 0
+    prompt_sec: float = 0.0
+    generation_sec: float = 0.0
+    cycles: int = 0
+    total_drafted: int = 0
+    total_accepted_draft: int = 0
+    total_draft_ms: float = 0.0
+    total_mtp_layer_ms: float = 0.0
+    total_draft_lm_head_ms: float = 0.0
+    total_sync_ms: float = 0.0
+    total_verify_ms: float = 0.0
+    total_rollback_ms: float = 0.0
+    total_mtp_sync_ms: float = 0.0
+    peak_memory_gb: float = 0.0
+    active_memory_gb: float = 0.0
+    accepted_hist: List[int] = field(default_factory=list)
+    k_hist: List[int] = field(default_factory=list)
+
+    @property
+    def prompt_tps(self) -> float:
+        return self.prompt_tokens / max(self.prompt_sec, 1e-9)
+
+    @property
+    def generation_tps(self) -> float:
+        # Exclude first token emitted during prefill when > 1 token generated
+        toks = max(self.generation_tokens - 1, 1) if self.generation_tokens > 1 else self.generation_tokens
+        return toks / max(self.generation_sec, 1e-9)
+
+    @property
+    def avg_k(self) -> float:
+        if self.cycles == 0:
+            return 0.0
+        return self.total_drafted / float(self.cycles)
+
+    @property
+    def mean_accepted_per_cycle(self) -> float:
+        # Total emitted per verify cycle = accepted_draft + 1 bonus/corrected token
+        if self.cycles == 0:
+            return 0.0
+        return (self.total_accepted_draft + self.cycles) / float(self.cycles)
+
+    @property
+    def mean_draft_accepted(self) -> float:
+        if self.cycles == 0:
+            return 0.0
+        return self.total_accepted_draft / float(self.cycles)
+
+    @property
+    def acceptance_rate_pct(self) -> float:
+        if self.total_drafted == 0:
+            return 0.0
+        return 100.0 * self.total_accepted_draft / float(self.total_drafted)
+
+    def to_dict(self) -> Dict[str, Any]:
+        c = max(self.cycles, 1)
+        return {
+            "num_draft_tokens": self.num_draft_tokens,
+            "dynamic_mode": self.dynamic_mode,
+            "shortlist_size": self.shortlist_size,
+            "shortlist_tiles_count": self.shortlist_tiles_count,
+            "prompt_tokens": self.prompt_tokens,
+            "generation_tokens": self.generation_tokens,
+            "prompt_tps": round(self.prompt_tps, 2),
+            "generation_tps": round(self.generation_tps, 2),
+            "cycles": self.cycles,
+            "avg_k": round(self.avg_k, 3),
+            "mean_emitted_per_cycle": round(self.mean_accepted_per_cycle, 3),
+            "mean_draft_accepted": round(self.mean_draft_accepted, 3),
+            "acceptance_rate_pct": round(self.acceptance_rate_pct, 2),
+            "avg_draft_ms": round(self.total_draft_ms / c, 2),
+            "avg_mtp_layer_ms": round(self.total_mtp_layer_ms / c, 2),
+            "avg_draft_lm_head_ms": round(self.total_draft_lm_head_ms / c, 2),
+            "avg_sync_ms": round(self.total_sync_ms / c, 2),
+            "avg_verify_ms": round(self.total_verify_ms / c, 2),
+            "avg_rollback_ms": round(self.total_rollback_ms / c, 3),
+            "avg_mtp_sync_ms": round(self.total_mtp_sync_ms / c, 2),
+            "peak_memory_gb": round(self.peak_memory_gb, 3),
+            "active_memory_gb": round(self.active_memory_gb, 3),
+        }
+
+
+def _get_peak_gb() -> float:
+    return float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else 0.0
+
+
+def _get_active_gb() -> float:
+    return float(mx.get_active_memory()) / 1e9 if hasattr(mx, "get_active_memory") else 0.0
+
+
+def speculative_stream_generate(
+    target_model: CoastlineQwen38Model,
+    drafter: CoastlineMTPDrafter,
+    prompt_tokens: Sequence[int] | mx.array,
+    *,
+    max_tokens: int = 128,
+    num_draft_tokens: int = 5,
+    temp: float = 0.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    eos_token_ids: Optional[Set[int]] = None,
+    prefill_step_size: int = 512,
+    variant: str = "auto",
+    profile_steps: bool = False,
+    shortlist_size: int = 32768,
+    dynamic_mode: str = "fixed",
+    conf_threshold: float = 0.45,
+    k_min: int = 3,
+    k_max: Optional[int] = None,
+    stats_out: Optional[SpeculativeStats] = None,
+) -> Generator[SpeculativeStep, None, None]:
+    """Exact lossless speculative decoding using `CoastlineMTPDrafter` + `CoastlineQwen38Model`.
+
+    - `temp <= 0.0`: Exact greedy verification (accepts longest draft prefix matching
+      `argmax(target_logits)` + emits bonus/corrected token).
+    - `temp > 0.0`: Exact Leviathan/Chen rejection sampling with full-vocab residual resampling
+      (exact target marginal even when draft uses a zero-RAM vocab shortlist!).
+    - Uses exact O(1) `rollback_hybrid_cache` across all 48 Gated DeltaNet + 16 Full Attention layers.
+    """
+    prompt_arr = (
+        prompt_tokens
+        if isinstance(prompt_tokens, mx.array)
+        else mx.array(list(prompt_tokens), dtype=mx.int32)
+    )
+    if prompt_arr.ndim == 2:
+        prompt_arr = prompt_arr[0]
+    total_prompt = int(prompt_arr.shape[0])
+    if total_prompt == 0:
+        raise ValueError("Prompt must contain at least one token.")
+
+    if dynamic_mode not in ("fixed", "two_stage", "per_step"):
+        raise ValueError(
+            f"Unsupported dynamic_mode={dynamic_mode!r}; expected 'fixed', 'two_stage', or 'per_step'"
+        )
+    K = int(k_max) if (dynamic_mode != "fixed" and k_max is not None) else int(num_draft_tokens)
+    if K < 1 or K > 8:
+        raise ValueError(f"num_draft_tokens K must be in [1, 8] (verify L=K+1 <= 9), got {K}")
+
+    eos_set = eos_token_ids or set()
+    target_cache = target_model.make_cache()
+    mtp_cache = drafter.make_cache()
+
+    vocab_size = int(target_model.config.vocab_size)
+    max_tiles = vocab_size // 16
+    shortlist_tiles: Optional[mx.array] = None
+    shortlist_tiles_list: Optional[List[int]] = None
+    shortlist_tile_set: Set[int] = set()
+    shortlist_row_ids: Optional[mx.array] = None
+    eff_shortlist_size = int(shortlist_size)
+    if eff_shortlist_size > 0 and eff_shortlist_size < vocab_size and max_tiles >= 1:
+        shortlist_tiles = build_draft_shortlist_tiles(
+            prompt_arr,
+            vocab_size,
+            base_size=eff_shortlist_size,
+            extra_special_ids=eos_set,
+        )
+        shortlist_tiles_list = [int(x) for x in shortlist_tiles.tolist()]
+        shortlist_tile_set = set(shortlist_tiles_list)
+        if temp > 0.0:
+            shortlist_row_ids = shortlist_tiles_to_row_ids(shortlist_tiles)
+
+    def _maybe_extend_shortlist(new_toks: Sequence[int]) -> None:
+        nonlocal shortlist_tiles, shortlist_tiles_list, shortlist_row_ids
+        if shortlist_tiles is None:
+            return
+        added = False
+        for tid in new_toks:
+            mt = int(tid) // 16
+            if 0 <= mt < max_tiles and mt not in shortlist_tile_set:
+                shortlist_tile_set.add(mt)
+                added = True
+        if added:
+            shortlist_tiles_list = sorted(shortlist_tile_set)
+            shortlist_tiles = mx.array(shortlist_tiles_list, dtype=mx.uint32)
+            if temp > 0.0:
+                shortlist_row_ids = shortlist_tiles_to_row_ids(shortlist_tiles)
+            stats.shortlist_tiles_count = len(shortlist_tiles_list)
+
+    stats = stats_out if stats_out is not None else SpeculativeStats()
+    stats.num_draft_tokens = K
+    stats.dynamic_mode = dynamic_mode
+    stats.shortlist_size = eff_shortlist_size if shortlist_tiles is not None else 0
+    stats.shortlist_tiles_count = len(shortlist_tiles_list) if shortlist_tiles_list is not None else 0
+    stats.prompt_tokens = total_prompt
+    stats.accepted_hist = [0] * (K + 1)
+    stats.k_hist = [0] * (K + 1)
+
+    # 1. Chunked prompt prefill (simultaneously prefills MTP KV cache with exact post-norm hiddens!)
+    t_prefill_start = time.perf_counter()
+    pos = 0
+    prev_last_hidden: Optional[mx.array] = None
+    while pos < total_prompt:
+        step = min(int(prefill_step_size), total_prompt - pos)
+        chunk = prompt_arr[pos : pos + step]
+        is_last = (pos + step) == total_prompt
+
+        h_chunk = target_model.forward_hidden(chunk[None, :], cache=target_cache, variant=variant)
+        # Feed MTP cache with shifted (emb(tok[1:]), hidden[:-1]) pairs
+        if prev_last_hidden is not None:
+            # Bridge boundary pair: (emb(chunk[0]), prev_last_hidden) + intra-chunk pairs
+            h_for_mtp = mx.concatenate([prev_last_hidden, h_chunk[:, :-1, :]], axis=1)
+            emb_for_mtp = target_model.embed_tokens(chunk[None, :])
+            _ = drafter.step_hidden(emb_for_mtp, h_for_mtp, mtp_cache)
+        elif step > 1:
+            drafter.prefill(target_model, chunk, h_chunk, mtp_cache)
+
+        prev_last_hidden = h_chunk[:, -1:, :]
+        if is_last:
+            last_hidden = prev_last_hidden
+            first_logits = target_model.lm_head(last_hidden, variant=variant)
+            if temp <= 0.0:
+                first_tok_arr = mx.argmax(first_logits[0, 0], axis=-1)
+                mx.eval(first_tok_arr, last_hidden, [c.state for c in target_cache], [c.state for c in mtp_cache])
+                first_tok = int(first_tok_arr.item())
+            else:
+                p0 = _compute_filtered_probs(first_logits[0, 0], temp=temp, top_p=top_p, top_k=top_k)
+                mx.eval(p0, last_hidden, [c.state for c in target_cache], [c.state for c in mtp_cache])
+                first_tok = _sample_from_probs(p0)
+        else:
+            mx.eval(prev_last_hidden, [c.state for c in target_cache], [c.state for c in mtp_cache])
+            mx.clear_cache()
+        pos += step
+
+    t_prefill_end = time.perf_counter()
+    stats.prompt_sec = max(t_prefill_end - t_prefill_start, 1e-9)
+    t_gen_start = t_prefill_end
+
+    # Yield first token emitted from prefill
+    gen_count = 1
+    stats.generation_tokens = 1
+    yield SpeculativeStep(
+        token=first_tok,
+        prompt_tokens=total_prompt,
+        generation_tokens=gen_count,
+        prompt_tps=stats.prompt_tps,
+        generation_tps=0.0,
+        peak_memory_gb=_get_peak_gb(),
+        cycle_index=0,
+        was_draft_accepted=False,
+    )
+    if first_tok in eos_set or gen_count >= int(max_tokens):
+        stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+        stats.peak_memory_gb = _get_peak_gb()
+        stats.active_memory_gb = _get_active_gb()
+        return
+
+    cur_tok = first_tok
+    cur_hidden = last_hidden
+    _maybe_extend_shortlist([first_tok])
+    cycle = 0
+
+    while gen_count < int(max_tokens):
+        cycle += 1
+        remaining = int(max_tokens) - gen_count
+        # Cap K to remaining tokens - 1 (verify always emits at least 1 token, up to K+1)
+        eff_k = min(K, max(1, remaining - 1)) if remaining > 1 else 0
+
+        if eff_k == 0:
+            # Final 1 token: plain B=1 decode step (no draft overhead needed!)
+            t_v0 = time.perf_counter()
+            inp_1 = mx.array([[cur_tok]], dtype=mx.int32)
+            lg_1, h_1 = target_model(inp_1, cache=target_cache, last_only=True, return_hidden=True, variant=variant)
+            if temp <= 0.0:
+                nt_arr = mx.argmax(lg_1[0, 0], axis=-1)
+                mx.eval(nt_arr, h_1)
+                nt = int(nt_arr.item())
+            else:
+                p_last = _compute_filtered_probs(lg_1[0, 0], temp=temp, top_p=top_p, top_k=top_k)
+                mx.eval(p_last, h_1)
+                nt = _sample_from_probs(p_last)
+            stats.total_verify_ms += (time.perf_counter() - t_v0) * 1000.0
+            gen_count += 1
+            stats.generation_tokens = gen_count
+            stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+            yield SpeculativeStep(
+                token=nt,
+                prompt_tokens=total_prompt,
+                generation_tokens=gen_count,
+                prompt_tps=stats.prompt_tps,
+                generation_tps=stats.generation_tps,
+                peak_memory_gb=_get_peak_gb(),
+                cycle_index=cycle,
+                was_draft_accepted=False,
+            )
+            break
+
+        # 2. Draft up to `eff_k` tokens via MTP-4bit (with optional zero-RAM shortlist & dynamic K)
+        draft_res = drafter.draft(
+            target_model,
+            cur_hidden,
+            cur_tok,
+            mtp_cache,
+            num_draft_tokens=eff_k,
+            temp=temp,
+            top_p=top_p,
+            top_k=top_k,
+            variant=variant,
+            profile_steps=profile_steps,
+            shortlist_tiles=shortlist_tiles,
+            shortlist_tiles_list=shortlist_tiles_list,
+            dynamic_mode=dynamic_mode,
+            conf_threshold=conf_threshold,
+            k_min=k_min,
+        )
+        actual_k = draft_res.actual_k
+        stats.total_draft_ms += draft_res.draft_ms
+        stats.total_mtp_layer_ms += draft_res.mtp_layer_ms
+        stats.total_draft_lm_head_ms += draft_res.lm_head_ms
+        stats.total_sync_ms += draft_res.sync_ms
+
+        # 3. Single batched Target Verification pass on `L = actual_k + 1` tokens with GDN snapshots
+        t_v0 = time.perf_counter()
+        if draft_res.tokens_arr is not None:
+            verify_ids = mx.concatenate(
+                [mx.array([[cur_tok]], dtype=mx.int32), draft_res.tokens_arr], axis=1
+            )  # [1, actual_k + 1] — zero mid-cycle sync!
+        else:
+            verify_ids = mx.array([[cur_tok] + draft_res.tokens], dtype=mx.int32)
+        verify_logits, verify_hiddens = target_model(
+            verify_ids,
+            cache=target_cache,
+            last_only=False,
+            return_hidden=True,
+            capture_snapshots=True,
+            variant=variant,
+        )
+
+        if temp <= 0.0:
+            target_preds = mx.argmax(verify_logits[0], axis=-1)  # [actual_k + 1]
+            if draft_res.tokens_arr is not None:
+                mx.eval(draft_res.tokens_arr, target_preds, verify_hiddens)
+                t_v1 = time.perf_counter()
+                draft_tok_list = [int(x) for x in draft_res.tokens_arr[0].tolist()]
+            else:
+                mx.eval(target_preds, verify_hiddens)
+                t_v1 = time.perf_counter()
+                draft_tok_list = draft_res.tokens
+            pred_list = [int(x) for x in target_preds.tolist()]
+
+            n_accepted = 0
+            for i in range(actual_k):
+                if pred_list[i] == draft_tok_list[i]:
+                    n_accepted += 1
+                else:
+                    break
+            bonus_tok = pred_list[n_accepted]
+        else:
+            mx.eval(verify_logits, verify_hiddens)
+            t_v1 = time.perf_counter()
+            assert draft_res.probs is not None
+            draft_tok_list = draft_res.tokens
+            n_accepted = 0
+            bonus_tok = -1
+            for i in range(actual_k):
+                p_tgt = _compute_filtered_probs(
+                    verify_logits[0, i], temp=temp, top_p=top_p, top_k=top_k
+                )
+                p_dft = draft_res.probs[i]
+                d_tok = draft_tok_list[i]
+                u = float(mx.random.uniform().item())
+                if shortlist_row_ids is not None and draft_res.slot_indices is not None:
+                    accepted, res_probs = exact_shortlist_rejection_step(
+                        p_tgt,
+                        p_dft,
+                        shortlist_row_ids,
+                        draft_token=d_tok,
+                        draft_slot_idx=draft_res.slot_indices[i],
+                        u=u,
+                    )
+                    if accepted:
+                        n_accepted += 1
+                    else:
+                        assert res_probs is not None
+                        bonus_tok = _sample_from_probs(res_probs)
+                        break
+                else:
+                    pt_d = float(p_tgt[d_tok].item())
+                    pd_d = float(p_dft[d_tok].item())
+                    accept_prob = min(1.0, pt_d / max(pd_d, 1e-30))
+                    if u < accept_prob:
+                        n_accepted += 1
+                    else:
+                        residual = mx.maximum(p_tgt - p_dft, 0.0)
+                        res_sum = float(mx.sum(residual).item())
+                        if res_sum > 1e-12:
+                            bonus_tok = _sample_from_probs(residual / res_sum)
+                        else:
+                            bonus_tok = _sample_from_probs(p_tgt)
+                        break
+            if bonus_tok < 0:
+                p_bonus = _compute_filtered_probs(
+                    verify_logits[0, actual_k], temp=temp, top_p=top_p, top_k=top_k
+                )
+                bonus_tok = _sample_from_probs(p_bonus)
+
+        stats.total_verify_ms += (t_v1 - t_v0) * 1000.0
+
+        # 4. Exact O(1) rollback of all 48 GDN + 16 Full Attention caches to `n_accepted`
+        t_rb0 = time.perf_counter()
+        rollback_hybrid_cache(target_cache, n_accepted=n_accepted, num_draft_tokens=actual_k)
+        next_hidden = mx.contiguous(verify_hiddens[:, n_accepted : n_accepted + 1, :])
+        accepted_hiddens_for_mtp = (
+            mx.contiguous(verify_hiddens[:, :n_accepted, :]) if n_accepted > 0 else None
+        )
+        if profile_steps:
+            mx.eval(next_hidden, [c.state for c in target_cache])
+            mx.synchronize()
+            t_rb1 = time.perf_counter()
+            stats.total_rollback_ms += (t_rb1 - t_rb0) * 1000.0
+            t_ms0 = time.perf_counter()
+            if n_accepted > 0 and accepted_hiddens_for_mtp is not None:
+                drafter.sync_accepted(
+                    target_model,
+                    draft_tok_list[:n_accepted],
+                    accepted_hiddens_for_mtp,
+                    mtp_cache,
+                )
+                mx.eval([c.state for c in mtp_cache])
+                mx.synchronize()
+            stats.total_mtp_sync_ms += (time.perf_counter() - t_ms0) * 1000.0
+        else:
+            # Combined rollback + MTP sync pipelined asynchronously via mx.async_eval!
+            # Starts immediately on GPU (freeing snapshots before next verify) while CPU yields
+            # tokens and queues the next draft + verify graph with zero inter-cycle stall!
+            if n_accepted > 0 and accepted_hiddens_for_mtp is not None:
+                drafter.sync_accepted(
+                    target_model,
+                    draft_tok_list[:n_accepted],
+                    accepted_hiddens_for_mtp,
+                    mtp_cache,
+                )
+            mx.async_eval(next_hidden, [c.state for c in target_cache], [c.state for c in mtp_cache])
+            t_rb1 = time.perf_counter()
+            stats.total_rollback_ms += (t_rb1 - t_rb0) * 1000.0
+
+        stats.cycles += 1
+        stats.total_drafted += actual_k
+        stats.total_accepted_draft += n_accepted
+        if n_accepted < len(stats.accepted_hist):
+            stats.accepted_hist[n_accepted] += 1
+        if actual_k < len(stats.k_hist):
+            stats.k_hist[actual_k] += 1
+
+        # 6. Yield accepted draft tokens + bonus/corrected token
+        emitted = draft_tok_list[:n_accepted] + [bonus_tok]
+        _maybe_extend_shortlist(emitted)
+        hit_eos = False
+        for idx_e, tok_id in enumerate(emitted):
+            if gen_count >= int(max_tokens):
+                break
+            gen_count += 1
+            stats.generation_tokens = gen_count
+            stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+            yield SpeculativeStep(
+                token=tok_id,
+                prompt_tokens=total_prompt,
+                generation_tokens=gen_count,
+                prompt_tps=stats.prompt_tps,
+                generation_tps=stats.generation_tps,
+                peak_memory_gb=_get_peak_gb(),
+                cycle_index=cycle,
+                was_draft_accepted=(idx_e < n_accepted),
+            )
+            if tok_id in eos_set:
+                hit_eos = True
+                break
+
+        if hit_eos:
+            break
+
+        cur_tok = bonus_tok
+        cur_hidden = next_hidden
+        if cycle % 32 == 0:
+            mx.clear_cache()
+
+    stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+    stats.peak_memory_gb = _get_peak_gb()
+    stats.active_memory_gb = _get_active_gb()
+
+
+
+# ==============================================================================
+# 4. Standalone Double-Buffered Streaming Generation (No-MTP Mode)
+# ==============================================================================
+
+
+def sample_next_token(
+    logits: mx.array,
+    *,
+    temp: float = 0.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+) -> mx.array:
+    """Sample a single token ID (shape `(1,)`) from `(1, V)` logits."""
+    logits_1d = logits.reshape(-1)
+    if temp <= 0.0:
+        return mx.argmax(logits_1d, axis=-1).reshape(1)
+
+    scaled = logits_1d.astype(mx.float32) / float(temp)
+    vocab_size = int(scaled.shape[-1])
+
+    if top_k > 0 and top_k < vocab_size:
+        kth_vals = mx.topk(scaled, k=top_k)
+        min_k = mx.min(kth_vals)
+        scaled = mx.where(scaled >= min_k, scaled, mx.array(-float("inf"), dtype=mx.float32))
+
+    if 0.0 < top_p < 1.0:
+        probs = mx.softmax(scaled, axis=-1)
+        sorted_indices = mx.argsort(probs)
+        sorted_probs = probs[sorted_indices]
+        cum_probs = mx.cumsum(sorted_probs, axis=-1)
+        keep_sorted = cum_probs > (1.0 - float(top_p))
+        keep_sorted = mx.concatenate([keep_sorted[:-1], mx.array([True])])
+        filtered_probs = mx.where(keep_sorted, sorted_probs, 0.0)
+        log_filtered = mx.log(mx.maximum(filtered_probs, 1e-30))
+        chosen_pos = mx.random.categorical(log_filtered)
+        return sorted_indices[chosen_pos].reshape(1)
+
+    return mx.random.categorical(scaled).reshape(1)
+
+
+@dataclass
+class StreamStep:
+    token: int
+    prompt_tokens: int
+    generation_tokens: int
+    prompt_tps: float
+    generation_tps: float
+    peak_memory_gb: float
+
+
+def stream_generate_tokens(
+    model: CoastlineQwen38Model,
+    prompt_tokens: Sequence[int] | mx.array,
+    *,
+    max_tokens: int = 128,
+    temp: float = 0.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    eos_token_ids: Optional[Set[int]] = None,
+    prefill_step_size: int = 512,
+    variant: str = "auto",
+) -> Generator[StreamStep, None, None]:
+    """Double-buffered streaming token generator using `mx.async_eval` pipelining."""
+    prompt_arr = (
+        prompt_tokens
+        if isinstance(prompt_tokens, mx.array)
+        else mx.array(list(prompt_tokens), dtype=mx.int32)
+    )
+    if prompt_arr.ndim == 2:
+        prompt_arr = prompt_arr[0]
+    total_prompt = int(prompt_arr.shape[0])
+    if total_prompt == 0:
+        raise ValueError("Prompt must contain at least one token.")
+
+    cache = model.make_cache()
+    eos_set = eos_token_ids or set()
+
+    def _decode_step(tok_1d: mx.array) -> mx.array:
+        logits = model(tok_1d[None, :], cache=cache, last_only=True, variant=variant)
+        return sample_next_token(logits[:, -1, :], temp=temp, top_p=top_p, top_k=top_k)
+
+    t_prefill_start = time.perf_counter()
+    pos = 0
+    while total_prompt - pos > 1:
+        remaining = (total_prompt - pos) - 1
+        step = min(int(prefill_step_size), remaining)
+        chunk = prompt_arr[pos : pos + step]
+        model.forward_hidden(chunk[None, :], cache=cache, variant=variant)
+        mx.eval([c.state for c in cache])
+        pos += step
+        mx.clear_cache()
+
+    y = _decode_step(prompt_arr[pos:])
+    mx.async_eval(y)
+
+    t_gen_start = 0.0
+    prompt_tps = 0.0
+    gen_count = 0
+
+    for n in range(int(max_tokens)):
+        next_y: Optional[mx.array] = None
+        if n + 1 < int(max_tokens):
+            next_y = _decode_step(y)
+            mx.async_eval(next_y)
+
+        if n == 0:
+            mx.eval(y)
+            t_prefill_end = time.perf_counter()
+            prefill_sec = max(t_prefill_end - t_prefill_start, 1e-9)
+            prompt_tps = total_prompt / prefill_sec
+            t_gen_start = t_prefill_end
+
+        tok_id = int(y.item())
+        gen_count = n + 1
+        gen_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+        gen_tps = (gen_count - 1) / gen_sec if gen_count > 1 else 0.0
+
+        yield StreamStep(
+            token=tok_id,
+            prompt_tokens=total_prompt,
+            generation_tokens=gen_count,
+            prompt_tps=prompt_tps,
+            generation_tps=gen_tps,
+            peak_memory_gb=_get_peak_gb(),
+        )
+
+        if tok_id in eos_set:
+            if next_y is not None:
+                mx.eval(next_y)
+            break
+
+        if (n + 1) % 256 == 0:
+            mx.clear_cache()
+
+        if next_y is not None:
+            y = next_y
+
+
+__all__ = [
+    "sample_next_token",
+    "StreamStep",
+    "stream_generate_tokens",
+    "DEFAULT_MANDATORY_SPECIAL_TILES",
+    "build_draft_shortlist_tiles",
+    "shortlist_tiles_to_row_ids",
+    "exact_shortlist_rejection_step",
+    "CoastlineMTPDrafter",
+    "DraftResult",
+    "SpeculativeStep",
+    "SpeculativeStats",
+    "load_coastline_mtp",
+    "speculative_stream_generate",
+]

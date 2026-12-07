@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "coastline-mlx"
+version = "0.1.0"
+description = "Apple Silicon MLX inference runtime, native MTP speculative engine, and OpenAI-compatible server for Coastline sub-2-bit Qwen3.8-27B models — built by inductive.ml"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+  { name = "inductive.ml" },
+]
+keywords = ["mlx", "apple-silicon", "llm", "inference", "metal", "speculative-decoding", "qwen3.8", "openai-api"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: MacOS X",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "mlx>=0.32.5",
+  "mlx-lm>=0.32.2",
+  "huggingface-hub>=0.25.0",
+  "safetensors>=0.4.5",
+  "transformers>=4.51.0",
+  "numpy>=1.26.0",
+  "fastapi>=0.115.0",
+  "uvicorn>=0.32.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+  "httpx>=0.27.0",
+]
+
+[project.scripts]
+coastline = "coastline_mlx.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/inductiveML/coastline-mlx"
+Repository = "https://github.com/inductiveML/coastline-mlx"
+Model = "https://huggingface.co/inductiveML/Coastline-Qwen3.8-27B-1.77bit"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/coastline_mlx"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
