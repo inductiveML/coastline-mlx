@@ -42,6 +42,7 @@ dev = [
 
 [project.scripts]
 coastline = "coastline_mlx.cli:main"
+coastline-mlx = "coastline_mlx.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/inductiveML/coastline-mlx"
