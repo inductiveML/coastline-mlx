@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set, Tuple, Union
 
 from coastline_mlx.model import (
     CoastlineQwen38Model,
@@ -12,8 +12,14 @@ from coastline_mlx.model import (
     load_coastline_27b_mlx,
 )
 from coastline_mlx.mtp import CoastlineMTPDrafter, load_coastline_mtp
+from coastline_mlx.qwen4.model import (
+    CoastlineQwen4Model,
+    load_coastline_qwen4,
+    resolve_qwen4_weight_paths,
+)
 
 DEFAULT_MODEL_ID: str = "inductiveML/Coastline-Qwen3.8-27B-1.77bit"
+DEFAULT_QWEN4_MODEL_ID: str = "inductiveML/Coastline-Qwen4-35B-A3B-2.41bit"
 DEFAULT_MTP_MODEL_ID: str = "mlx-community/Qwen3.8-27B-MTP-4bit"
 
 
@@ -39,18 +45,36 @@ def resolve_model_dir(model_path_or_id: str | Path) -> Path:
     return Path(local_dir).resolve()
 
 
+def detect_model_arch(model_dir: str | Path) -> str:
+    """Detect model architecture (`qwen4_moe` or `qwen38`) from `config.json`."""
+    cfg_path = Path(model_dir) / "config.json"
+    if not cfg_path.is_file():
+        return "qwen38"
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    model_type = str(data.get("model_type", "")).lower()
+    text_type = str(data.get("text_config", {}).get("model_type", "")).lower()
+    archs = " ".join(str(a) for a in data.get("architectures", [])).lower()
+    if "qwen4" in model_type or "qwen4" in text_type or "qwen4" in archs:
+        return "qwen4_moe"
+    return "qwen38"
+
+
 def resolve_weights_path(
     model_dir: str | Path,
     safetensors_path: Optional[str | Path] = None,
 ) -> Path:
-    """Auto-detect `model.safetensors` or `coastline_*.safetensors` inside `model_dir`."""
-    return _resolve_safetensors_path(Path(model_dir), safetensors_path)
+    """Auto-detect decoder `.safetensors` inside `model_dir`."""
+    mdir = Path(model_dir)
+    if detect_model_arch(mdir) == "qwen4_moe":
+        dec_path, _ = resolve_qwen4_weight_paths(mdir, safetensors_path=safetensors_path)
+        return dec_path
+    return _resolve_safetensors_path(mdir, safetensors_path)
 
 
 def load_eos_token_ids(
     model_dir: Path,
     tokenizer: Any,
-    model: CoastlineQwen38Model,
+    model: Union[CoastlineQwen38Model, CoastlineQwen4Model],
 ) -> Set[int]:
     """Collect all EOS / stop token IDs from generation_config, config, and tokenizer."""
     eos: Set[int] = set()
@@ -63,7 +87,7 @@ def load_eos_token_ids(
         elif isinstance(raw_eos, list):
             eos.update(int(x) for x in raw_eos)
 
-    cfg_eos = model.config.eos_token_id
+    cfg_eos = getattr(model.config, "eos_token_id", None)
     if isinstance(cfg_eos, int):
         eos.add(cfg_eos)
     elif isinstance(cfg_eos, list):
@@ -72,6 +96,12 @@ def load_eos_token_ids(
     tok_eos = getattr(tokenizer, "eos_token_id", None)
     if isinstance(tok_eos, int):
         eos.add(tok_eos)
+    # Also include standard chat-template stop token if present in vocab
+    for tok_str in ("<|im_end|>", "<|endoftext|>"):
+        if hasattr(tokenizer, "convert_tokens_to_ids"):
+            tid = tokenizer.convert_tokens_to_ids(tok_str)
+            if isinstance(tid, int) and tid >= 0:
+                eos.add(tid)
     return eos
 
 
@@ -83,44 +113,77 @@ def load_model_and_tokenizer(
     mtp_model: Optional[str | Path] = None,
     repack_mode: str = "soa",
     use_dual_gemv: bool = True,
+    engram_mode: str = "auto",
+    use_megakernel: bool = True,
     verbose: bool = True,
 ) -> Tuple[
-    CoastlineQwen38Model,
+    Union[CoastlineQwen38Model, CoastlineQwen4Model],
     Optional[CoastlineMTPDrafter],
     Any,
     Set[int],
     Dict[str, Any],
     Path,
 ]:
-    """Resolve and load target model, optional native MTP-4bit drafter, and tokenizer."""
+    """Auto-detect architecture and load model, optional MTP drafter, and tokenizer."""
     from transformers import AutoTokenizer
 
     model_dir = resolve_model_dir(model_path_or_id)
-    weights_path = resolve_weights_path(model_dir, safetensors_path)
-
-    model, manifest = load_coastline_27b_mlx(
-        model_dir,
-        safetensors_path=weights_path,
-        repack_mode=repack_mode,
-        use_dual_gemv=use_dual_gemv,
-        verbose=verbose,
-    )
+    arch = detect_model_arch(model_dir)
 
     drafter: Optional[CoastlineMTPDrafter] = None
-    if use_mtp:
-        mtp_src = mtp_model if mtp_model is not None else DEFAULT_MTP_MODEL_ID
-        drafter = load_coastline_mtp(mtp_src, verbose=verbose)
+    if arch == "qwen4_moe":
+        model, manifest = load_coastline_qwen4(
+            model_dir,
+            safetensors_path=safetensors_path,
+            engram_mode=engram_mode,
+            use_megakernel=use_megakernel,
+            verbose=verbose,
+        )
+    else:
+        weights_path = resolve_weights_path(model_dir, safetensors_path)
+        model, manifest = load_coastline_27b_mlx(
+            model_dir,
+            safetensors_path=weights_path,
+            repack_mode=repack_mode,
+            use_dual_gemv=use_dual_gemv,
+            verbose=verbose,
+        )
+        if use_mtp:
+            mtp_src = mtp_model if mtp_model is not None else DEFAULT_MTP_MODEL_ID
+            drafter = load_coastline_mtp(mtp_src, verbose=verbose)
 
     tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
     eos_ids = load_eos_token_ids(model_dir, tokenizer, model)
     return model, drafter, tokenizer, eos_ids, manifest, model_dir
 
 
+def load(
+    model_path_or_id: str | Path,
+    *,
+    engram_mode: str = "auto",
+    use_mtp: bool = True,
+    mtp_model: Optional[str | Path] = None,
+    verbose: bool = True,
+) -> Tuple[Union[CoastlineQwen38Model, CoastlineQwen4Model], Any]:
+    """Convenience API: `model, tokenizer = coastline_mlx.load(repo_or_path)`."""
+    model, _, tokenizer, _, _, _ = load_model_and_tokenizer(
+        model_path_or_id,
+        use_mtp=use_mtp,
+        mtp_model=mtp_model,
+        engram_mode=engram_mode,
+        verbose=verbose,
+    )
+    return model, tokenizer
+
+
 __all__ = [
     "DEFAULT_MODEL_ID",
+    "DEFAULT_QWEN4_MODEL_ID",
     "DEFAULT_MTP_MODEL_ID",
+    "detect_model_arch",
     "resolve_model_dir",
     "resolve_weights_path",
     "load_eos_token_ids",
     "load_model_and_tokenizer",
+    "load",
 ]

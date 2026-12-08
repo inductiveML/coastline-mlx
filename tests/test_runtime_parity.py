@@ -9,47 +9,47 @@ import numpy as np
 import pytest
 
 from coastline_mlx.kernels.decode import (
-    embed_lookup_qtip_mlx,
+    embed_lookup_cquant_mlx,
     repack_175_soa,
     repack_175_soa_u2,
     repack_200_soa,
     repack_200_soa_u4,
     unpack_175_sequences_mlx,
     unpack_200_sequences_mlx,
-    unpack_qtip_to_dense_mlx,
+    unpack_cquant_to_dense_mlx,
     unrepack_soa_to_raw,
 )
 from coastline_mlx.kernels.fused import (
-    fused_attn_gate_rht_6144,
+    fused_attn_gate_basis_6144,
     fused_gated_delta_with_snapshots,
     fused_gdn_pre_delta_decode,
     fused_gdn_pre_delta_multi,
     fused_qknorm_rope_decode,
     fused_qknorm_rope_multi,
-    fused_rmsnorm_gated_rht_6144,
+    fused_rmsnorm_gated_basis_6144,
 )
 from coastline_mlx.kernels.gemv import (
     build_paired_lut_200,
     build_paired_luts_175,
-    qtip_dual_gemm_small_b_175,
-    qtip_dual_gemv_v5_hyb_175,
-    qtip_gemm_small_b,
-    qtip_gemv_v4_vec,
-    qtip_gemv_v5_hyb_175,
-    qtip_gemv_v5_hyb_200,
-    qtip_lm_head_shortlist_gemv,
-    qtip_unpack_soa_v5_to_dense,
+    cquant_dual_gemm_small_b_175,
+    cquant_dual_gemv_v5_hyb_175,
+    cquant_gemm_small_b,
+    cquant_gemv_v4_vec,
+    cquant_gemv_v5_hyb_175,
+    cquant_gemv_v5_hyb_200,
+    cquant_lm_head_shortlist_gemv,
+    cquant_unpack_soa_v5_to_dense,
     shortlist_argmax_and_confidence,
 )
 from coastline_mlx.kernels.transforms import (
     BACKBONE_LEFT_SEED,
     BACKBONE_RIGHT_SEED,
-    fused_mlp_rht_swiglu_rht_17408,
-    fused_rht_inv_residual_add_5120,
-    fused_rmsnorm_rht_forward_5120,
-    get_rht,
+    fused_mlp_basis_swiglu_basis_17408,
+    fused_basis_inv_residual_add_5120,
+    fused_rmsnorm_basis_forward_5120,
+    get_ortho_basis,
 )
-from coastline_mlx.layers import CoastlineQTIPLMHead
+from coastline_mlx.layers import CoastlineQuantLMHead
 from coastline_mlx.model import _gated_delta_ops_with_snapshots
 from coastline_mlx.mtp import build_draft_shortlist_tiles, shortlist_tiles_to_row_ids
 
@@ -124,10 +124,10 @@ def test_soa_and_vec_repack_roundtrip():
 @pytest.mark.parametrize("d", [48, 1024, 5120, 6144, 10240, 12288, 17408])
 def test_metal_transform_invertibility_all_dims(d: int):
     mx.random.seed(300 + d)
-    rht = get_rht(d, BACKBONE_RIGHT_SEED)
+    basis = get_ortho_basis(d, BACKBONE_RIGHT_SEED)
     x = mx.random.normal((2, d)).astype(mx.float32)
-    y = rht.apply_last(x, out_dtype=mx.float32)
-    x_rec = rht.apply_last_inv(y, out_dtype=mx.float32)
+    y = basis.apply_last(x, out_dtype=mx.float32)
+    x_rec = basis.apply_last_inv(y, out_dtype=mx.float32)
     mx.eval(x, y, x_rec)
     assert float(mx.max(mx.abs(x_rec - x)).item()) < 5e-5
 
@@ -137,31 +137,31 @@ def test_fused_block_transforms_5120_and_17408():
     x = mx.random.normal((1, 2, 5120)).astype(mx.bfloat16)
     res = mx.random.normal((1, 2, 5120)).astype(mx.bfloat16)
     w_p1 = (1.0 + mx.random.normal((5120,)) * 0.05).astype(mx.float32)
-    rht_r = get_rht(5120, BACKBONE_RIGHT_SEED)
-    rht_l = get_rht(5120, BACKBONE_LEFT_SEED)
+    basis_r = get_ortho_basis(5120, BACKBONE_RIGHT_SEED)
+    basis_l = get_ortho_basis(5120, BACKBONE_LEFT_SEED)
 
-    got_pro = fused_rmsnorm_rht_forward_5120(x, w_p1, 1e-6, rht_r.signs, rht_r.U_p, out_dtype=mx.float32)
-    ref_pro = rht_r.apply_last(mx.fast.rms_norm(x.astype(mx.float32), w_p1, 1e-6), out_dtype=mx.float32)
+    got_pro = fused_rmsnorm_basis_forward_5120(x, w_p1, 1e-6, basis_r.signs, basis_r.U_p, out_dtype=mx.float32)
+    ref_pro = basis_r.apply_last(mx.fast.rms_norm(x.astype(mx.float32), w_p1, 1e-6), out_dtype=mx.float32)
     mx.eval(got_pro, ref_pro)
     assert float(mx.max(mx.abs(got_pro - ref_pro)).item()) < 1e-4
 
-    got_epi = fused_rht_inv_residual_add_5120(x, res, rht_l.signs, rht_l.U_p_T, out_dtype=mx.float32)
-    ref_epi = res.astype(mx.float32) + rht_l.apply_last_inv(x, out_dtype=mx.float32)
+    got_epi = fused_basis_inv_residual_add_5120(x, res, basis_l.signs, basis_l.U_p_T, out_dtype=mx.float32)
+    ref_epi = res.astype(mx.float32) + basis_l.apply_last_inv(x, out_dtype=mx.float32)
     mx.eval(got_epi, ref_epi)
     assert float(mx.max(mx.abs(got_epi - ref_epi)).item()) < 1e-4
 
     # 17408 SwiGLU transition
     g_rot = mx.random.normal((1, 2, 17408)).astype(mx.bfloat16)
     u_rot = mx.random.normal((1, 2, 17408)).astype(mx.bfloat16)
-    rht_ml = get_rht(17408, BACKBONE_LEFT_SEED)
-    rht_mr = get_rht(17408, BACKBONE_RIGHT_SEED)
-    got_mlp = fused_mlp_rht_swiglu_rht_17408(
-        g_rot, u_rot, rht_ml.signs, rht_ml.U_p_T, rht_mr.signs, rht_mr.U_p, out_dtype=mx.float32
+    basis_ml = get_ortho_basis(17408, BACKBONE_LEFT_SEED)
+    basis_mr = get_ortho_basis(17408, BACKBONE_RIGHT_SEED)
+    got_mlp = fused_mlp_basis_swiglu_basis_17408(
+        g_rot, u_rot, basis_ml.signs, basis_ml.U_p_T, basis_mr.signs, basis_mr.U_p, out_dtype=mx.float32
     )
-    g_d = rht_ml.apply_last_inv(g_rot, out_dtype=mx.float32)
-    u_d = rht_ml.apply_last_inv(u_rot, out_dtype=mx.float32)
+    g_d = basis_ml.apply_last_inv(g_rot, out_dtype=mx.float32)
+    u_d = basis_ml.apply_last_inv(u_rot, out_dtype=mx.float32)
     act = (g_d * mx.sigmoid(g_d)) * u_d
-    ref_mlp = rht_mr.apply_last(act, out_dtype=mx.float32)
+    ref_mlp = basis_mr.apply_last(act, out_dtype=mx.float32)
     mx.eval(got_mlp, ref_mlp)
     assert float(mx.max(mx.abs(got_mlp - ref_mlp)).item()) < 5e-4
 
@@ -182,25 +182,25 @@ def test_gemv_and_small_b_kernels_exact(B: int):
     alpha_b = mx.random.uniform(0.5, 1.5, (m,)).astype(mx.float16)
     x = mx.random.normal((1, B, n)).astype(mx.bfloat16)
 
-    q_a = unpack_qtip_to_dense_mlx(raw_a, lut_a, m, n, 1.75, out_dtype=mx.float32, repacked_soa=False)
-    q_b = unpack_qtip_to_dense_mlx(raw_b, lut_b, m, n, 1.75, out_dtype=mx.float32, repacked_soa=False)
+    q_a = unpack_cquant_to_dense_mlx(raw_a, lut_a, m, n, 1.75, out_dtype=mx.float32, repacked_soa=False)
+    q_b = unpack_cquant_to_dense_mlx(raw_b, lut_b, m, n, 1.75, out_dtype=mx.float32, repacked_soa=False)
     ref_a = mx.matmul(x.astype(mx.float32), q_a.T) * alpha_a.astype(mx.float32)
     ref_b = mx.matmul(x.astype(mx.float32), q_b.T) * alpha_b.astype(mx.float32)
 
     if B == 1:
-        got_a = qtip_gemv_v5_hyb_175(x, soa_a, p1_a, p2_a, alpha_a, m, n, out_dtype=mx.float32)
-        da, db = qtip_dual_gemv_v5_hyb_175(
+        got_a = cquant_gemv_v5_hyb_175(x, soa_a, p1_a, p2_a, alpha_a, m, n, out_dtype=mx.float32)
+        da, db = cquant_dual_gemv_v5_hyb_175(
             x, soa_a, p1_a, p2_a, alpha_a, soa_b, p1_b, p2_b, alpha_b, m, n, out_dtype=mx.float32
         )
         # Also test V5 dense unpack parity
-        q_v5 = qtip_unpack_soa_v5_to_dense(soa_a, p1_a, p2_a, m, n, out_dtype=mx.float32)
+        q_v5 = cquant_unpack_soa_v5_to_dense(soa_a, p1_a, p2_a, m, n, out_dtype=mx.float32)
         mx.eval(q_v5, q_a)
         assert float(mx.max(mx.abs(q_v5 - q_a)).item()) == 0.0
     else:
-        got_a = qtip_gemm_small_b(
+        got_a = cquant_gemm_small_b(
             x, soa_a, lut_a, alpha_a, m, n, 1.75, lut_p1=p1_a, lut_p2=p2_a, out_dtype=mx.float32
         )
-        da, db = qtip_dual_gemm_small_b_175(
+        da, db = cquant_dual_gemm_small_b_175(
             x, soa_a, p1_a, p2_a, alpha_a, soa_b, p1_b, p2_b, alpha_b, m, n, out_dtype=mx.float32
         )
 
@@ -212,13 +212,13 @@ def test_gemv_and_small_b_kernels_exact(B: int):
     # 2.00 bpw u4
     raw200 = mx.random.randint(0, 256, ((m * n) // 256, 64), dtype=mx.uint8)
     u4 = repack_200_soa_u4(raw200, m, n, group_size=32)
-    q200 = unpack_qtip_to_dense_mlx(raw200, lut_a, m, n, 2.0, out_dtype=mx.float32, repacked_soa=False)
+    q200 = unpack_cquant_to_dense_mlx(raw200, lut_a, m, n, 2.0, out_dtype=mx.float32, repacked_soa=False)
     ref200 = mx.matmul(x.astype(mx.float32), q200.T) * alpha_a.astype(mx.float32)
     if B == 1:
         p2_200 = build_paired_lut_200(lut_a)
-        got200 = qtip_gemv_v5_hyb_200(x, u4, lut_a, p2_200, alpha_a, m, n, is_u4=True, out_dtype=mx.float32)
+        got200 = cquant_gemv_v5_hyb_200(x, u4, lut_a, p2_200, alpha_a, m, n, is_u4=True, out_dtype=mx.float32)
     else:
-        got200 = qtip_gemm_small_b(x, u4, lut_a, alpha_a, m, n, 2.0, is_u2_or_u4=True, out_dtype=mx.float32)
+        got200 = cquant_gemm_small_b(x, u4, lut_a, alpha_a, m, n, 2.0, is_u2_or_u4=True, out_dtype=mx.float32)
     mx.eval(ref200, got200)
     assert float(mx.max(mx.abs(got200 - ref200)).item()) < 1e-4
 
@@ -232,7 +232,7 @@ def test_shortlist_lm_head_and_argmax_conf_exact():
     alpha = mx.random.uniform(0.5, 1.5, (m,)).astype(mx.float16)
     x = (mx.random.normal((1, 1, n)) * 0.25).astype(mx.bfloat16)
 
-    ref_full = qtip_gemv_v4_vec(
+    ref_full = cquant_gemv_v4_vec(
         x, w_u4, lut, alpha, m, n, 2.0,
         group_size=32, num_sg=4, m_tiles_per_tg=2, split_k=1, use_tg_lut=True, out_dtype=mx.float32,
     )
@@ -240,7 +240,7 @@ def test_shortlist_lm_head_and_argmax_conf_exact():
 
     tids_2k = mx.array(list(range(1536)) + [1800, 2000, 2047], dtype=mx.uint32)
     rows_2k = shortlist_tiles_to_row_ids(tids_2k)
-    got_2k = qtip_lm_head_shortlist_gemv(x, w_u4, lut, alpha, tids_2k, out_dtype=mx.float32)
+    got_2k = cquant_lm_head_shortlist_gemv(x, w_u4, lut, alpha, tids_2k, out_dtype=mx.float32)
     ref_2k = mx.take(ref_full, rows_2k.astype(mx.int32), axis=-1)
     mx.eval(got_2k, ref_2k)
     assert float(mx.max(mx.abs(got_2k - ref_2k)).item()) == 0.0
@@ -263,7 +263,7 @@ def test_shortlist_lm_head_and_argmax_conf_exact():
     assert abs(float(conf[2].item()) - exp_p1) < 1e-5
 
     # Zero persistent RAM duplication check
-    hd = CoastlineQTIPLMHead(
+    hd = CoastlineQuantLMHead(
         w_u4, lut, alpha, vocab_size=m, hidden_size=n, bpw=2.0, group_size=32, is_repacked=True, is_u2_or_u4=True
     )
     mx.eval(hd.w_packed, hd.lut, hd.row_alpha)
@@ -289,7 +289,7 @@ def test_embedding_row256_and_gdn_vec4_snapshots():
     lut = (mx.random.normal((4096,)) * 0.2).astype(mx.float16)
     alpha = mx.random.uniform(0.5, 1.5, (v,)).astype(mx.float16)
     toks = mx.array([[0, 5, 17, 31]], dtype=mx.int32)
-    got = embed_lookup_qtip_mlx(raw, lut, alpha, toks, hidden_size=d)
+    got = embed_lookup_cquant_mlx(raw, lut, alpha, toks, hidden_size=d)
     st_all = unpack_175_sequences_mlx(raw).reshape(v, d)
     ref = mx.take(lut.astype(mx.float32), st_all.astype(mx.int32))[toks] * alpha.astype(mx.float32)[toks][..., None]
     mx.eval(got, ref)
@@ -334,12 +334,12 @@ def test_embedding_row256_and_gdn_vec4_snapshots():
     mx.eval(q_m, k_m, g_m, q_d, k_d, g_d)
     assert float(mx.max(mx.abs(q_m[:, :, :1, :].astype(mx.float32) - q_d.astype(mx.float32))).item()) < 1e-4
 
-    # Fused 6144 gate/norm+RHT smoke
-    rht6 = get_rht(6144, BACKBONE_RIGHT_SEED)
+    # Fused 6144 gate/norm+Basis smoke
+    rht6 = get_ortho_basis(6144, BACKBONE_RIGHT_SEED)
     a6 = mx.random.normal((1, 2, 6144)).astype(mx.bfloat16)
     g6 = mx.random.normal((1, 2, 6144)).astype(mx.bfloat16)
     w_n = mx.ones((128,), dtype=mx.bfloat16)
-    out_ag = fused_attn_gate_rht_6144(a6, g6, rht6.signs, rht6.U_p)
-    out_rg = fused_rmsnorm_gated_rht_6144(a6.reshape(1, 2, 48, 128), g6.reshape(1, 2, 48, 128), w_n, 1e-6, rht6.signs, rht6.U_p)
+    out_ag = fused_attn_gate_basis_6144(a6, g6, rht6.signs, rht6.U_p)
+    out_rg = fused_rmsnorm_gated_basis_6144(a6.reshape(1, 2, 48, 128), g6.reshape(1, 2, 48, 128), w_n, 1e-6, rht6.signs, rht6.U_p)
     mx.eval(out_ag, out_rg)
     assert out_ag.shape == (1, 2, 6144) and out_rg.shape == (1, 2, 6144)

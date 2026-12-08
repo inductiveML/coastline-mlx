@@ -1,0 +1,1778 @@
+"""Full 40-Layer Coastline Qwen4-35B-A3B 2.41-bit MLX Runtime.
+
+Hybrid 40-layer architecture:
+  - 30 GatedDeltaNet linear-attention layers + 10 QSA full-attention layers
+  - 4-stream rank-256 HyperConnections (81 total: 40 attn + 40 mlp + 1 final mixer)
+  - Layer-2 PLE / 4-bit Engram table (zero-copy Metal mmap or low-RAM CPU mmap)
+  - 256-expert top-8 MoE + shared expert with persistent 80-TG megakernel decode
+"""
+
+from __future__ import annotations
+
+import gc
+import inspect
+import json
+import math
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+from mlx_lm.models.base import create_attention_mask
+from mlx_lm.models.cache import ArraysCache, KVCache
+from mlx_lm.models.gated_delta import gated_delta_kernel, gated_delta_update
+
+from coastline_mlx.kernels.fused import (
+    fused_gated_delta_with_snapshots,
+    fused_gdn_pre_delta_decode,
+    fused_gdn_pre_delta_multi,
+    fused_qknorm_rope_decode,
+    fused_qknorm_rope_multi,
+)
+from coastline_mlx.kernels.transforms import (
+    BACKBONE_LEFT_SEED,
+    BACKBONE_RIGHT_SEED,
+    BACKBONE_SEED,
+    EMBED_SEED,
+    LM_HEAD_SEED,
+)
+from coastline_mlx.qwen4.fused import (
+    fused_gdn_norm_sigmoid_rht4096,
+    fused_hc_epilogue_rht8192_mix,
+    fused_hc_mid_rht256_silu_rht256,
+    fused_hc_prologue_8192,
+    fused_hc_residual_inject_8192,
+    fused_qsa_gate_rht4096,
+)
+from coastline_mlx.qwen4.gemv import (
+    build_paired_lut_200,
+    build_paired_lut_300,
+    fused_moe_router_topk8,
+    cquant_dual_gemv_300_soa,
+    cquant_linear_rot,
+    cquant_moe_indexed_down_2d_soa,
+    cquant_moe_indexed_down_reduce_soa,
+    cquant_moe_indexed_gate_up_soa,
+)
+from coastline_mlx.qwen4.basis import (
+    PowerOf2BasisMLX,
+    fused_moe_rht512_swiglu_rht512,
+    get_qwen4_basis,
+)
+from coastline_mlx.qwen4.megakernel import (
+    fused_inv_basis2048_hc_inject,
+    fused_ple_gate_conv_t1,
+    megakernel_moe_9slot_80tg,
+)
+from coastline_mlx.qwen4.decode import (
+    embed_lookup_cquant_200_mlx,
+    q4_0_engram_gather_mlx,
+    repack_lane_soa_mlx,
+    unpack_cquant_to_dense_mlx,
+    unpack_soa_experts_batch_to_dense_mlx,
+    unpack_soa_to_dense_mlx,
+)
+
+
+# ==============================================================================
+# 1. Configuration
+# ==============================================================================
+
+
+@dataclass
+class CoastlineQwen4Config:
+    vocab_size: int = 248320
+    hidden_size: int = 2048
+    num_hidden_layers: int = 40
+    full_attention_interval: int = 4
+    rms_norm_eps: float = 1e-6
+
+    # HyperConnections
+    hc_count: int = 4
+    hc_lowrank: int = 256
+
+    # MoE
+    num_experts: int = 256
+    num_experts_per_tok: int = 8
+    moe_intermediate_size: int = 512
+    shared_expert_intermediate_size: int = 512
+    norm_topk_prob: bool = True
+
+    # QSA Full Attention
+    num_attention_heads: int = 16
+    num_key_value_heads: int = 2
+    head_dim: int = 256
+    rope_theta: float = 10_000_000.0
+    partial_rotary_factor: float = 0.25
+    indexer_n_heads: int = 4
+    indexer_kv_heads: int = 1
+    indexer_head_dim: int = 128
+    indexer_budget: int = 2048
+    indexer_compress_ratio: int = 4
+
+    # Linear Attention (GatedDeltaNet)
+    linear_num_key_heads: int = 16
+    linear_key_head_dim: int = 128
+    linear_num_value_heads: int = 32
+    linear_value_head_dim: int = 128
+    linear_conv_kernel_dim: int = 4
+    output_gate_type: str = "sigmoid"
+
+    # PLE / Engram
+    ple_layer_ids: Tuple[int, ...] = (2,)
+    ple_embed_dim: int = 2048
+    ple_conv_kernel_size: int = 4
+    ngram_size: int = 3
+    heads_per_ngram: int = 8
+    ngram_vocab_size_base: int = 10_000_000
+
+    layer_types: Optional[List[str]] = None
+    max_position_embeddings: int = 1048576
+    bos_token_id: int = 248044
+    eos_token_id: Union[int, List[int]] = 248044
+    backbone_seed: int = BACKBONE_SEED
+    embed_seed: int = EMBED_SEED
+    lm_head_seed: int = LM_HEAD_SEED
+
+    @property
+    def rotary_dim(self) -> int:
+        return int(self.head_dim * self.partial_rotary_factor)
+
+    @property
+    def hc_hidden_size(self) -> int:
+        return self.hc_count * self.hidden_size
+
+    @property
+    def eos_id_int(self) -> int:
+        return int(self.eos_token_id[0] if isinstance(self.eos_token_id, list) else self.eos_token_id)
+
+    def is_linear_layer(self, layer_idx: int) -> bool:
+        if self.layer_types is not None and layer_idx < len(self.layer_types):
+            return self.layer_types[layer_idx] == "linear_attention"
+        return (layer_idx + 1) % self.full_attention_interval != 0
+
+    def has_ple(self, layer_idx: int) -> bool:
+        return (layer_idx + 1) in self.ple_layer_ids
+
+    @classmethod
+    def from_dict(cls, params: Dict[str, Any]) -> "CoastlineQwen4Config":
+        src = params["text_config"] if isinstance(params.get("text_config"), dict) else params
+        rope_params = src.get("rope_parameters") or {}
+        rope_theta = rope_params.get("rope_theta", src.get("rope_theta", cls.rope_theta))
+        partial_rotary_factor = rope_params.get(
+            "partial_rotary_factor",
+            src.get("partial_rotary_factor", cls.partial_rotary_factor),
+        )
+        valid_fields = set(inspect.signature(cls).parameters.keys())
+        kwargs: Dict[str, Any] = {}
+        for k, v in src.items():
+            if k in valid_fields:
+                kwargs[k] = v
+        kwargs["rope_theta"] = float(rope_theta)
+        kwargs["partial_rotary_factor"] = float(partial_rotary_factor)
+        if "ple_layer_ids" in kwargs and isinstance(kwargs["ple_layer_ids"], list):
+            kwargs["ple_layer_ids"] = tuple(int(x) for x in kwargs["ple_layer_ids"])
+        return cls(**kwargs)
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> "CoastlineQwen4Config":
+        return cls.from_dict(json.loads(Path(path).read_text()))
+
+
+# ==============================================================================
+# 2. Core Building Blocks (Norms, Coastline Linear, Embedding, LM Head)
+# ==============================================================================
+
+
+class Qwen4ZeroCenteredRMSNorm(nn.Module):
+    """Zero-centered RMSNorm (`1.0 + weight` in FP32) with optional `group_size`."""
+
+    def __init__(self, dims: int, group_size: Optional[int] = None, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.dims = int(dims)
+        self.group_size = int(group_size) if group_size is not None else None
+        self.eps = float(eps)
+        self.weight_plus_1 = mx.ones((self.dims,), dtype=mx.float32)
+
+    def load_raw_weight(self, raw_weight: mx.array) -> None:
+        self.weight_plus_1 = 1.0 + raw_weight.astype(mx.float32)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        x_f = x.astype(mx.float32)
+        if self.group_size is not None:
+            orig_shape = x.shape
+            n_g = self.dims // self.group_size
+            xg = x_f.reshape(*orig_shape[:-1], n_g, self.group_size)
+            out = mx.fast.rms_norm(xg, None, self.eps).reshape(orig_shape)
+            return (out * self.weight_plus_1).astype(x.dtype)
+        return mx.fast.rms_norm(x_f, self.weight_plus_1, self.eps).astype(x.dtype)
+
+
+class Qwen4RMSNormGated(nn.Module):
+    """Raw Gated RMSNorm (NO +1.0) with configurable activation (`sigmoid` for Qwen4 GDN!)."""
+
+    def __init__(self, hidden_size: int, eps: float = 1e-6, activation: str = "sigmoid") -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.eps = float(eps)
+        self.activation = str(activation)
+        self.weight = mx.ones((self.hidden_size,), dtype=mx.bfloat16)
+
+    def load_raw_weight(self, raw_weight: mx.array) -> None:
+        self.weight = raw_weight.astype(mx.bfloat16)
+
+    def __call__(self, x: mx.array, gate: mx.array) -> mx.array:
+        in_dtype = x.dtype
+        normed = mx.fast.rms_norm(x.astype(mx.float32), None, self.eps).astype(in_dtype)
+        normed = normed * self.weight.astype(in_dtype)
+        g_f = gate.astype(mx.float32)
+        act = mx.sigmoid(g_f) if self.activation == "sigmoid" else nn.silu(g_f)
+        return (normed.astype(mx.float32) * act).astype(in_dtype)
+
+
+class Qwen4QuantLinear(nn.Module):
+    """Coastline 2.00 / 3.00 bpw rotated linear projection with power-of-2 Metal Basis."""
+
+    def __init__(
+        self,
+        m: int,
+        n: int,
+        bpw: float,
+        packed: mx.array,
+        row_alpha: mx.array,
+        lut: mx.array,
+        basis_left: Optional[PowerOf2BasisMLX],
+        basis_right: Optional[PowerOf2BasisMLX],
+        bias: Optional[mx.array] = None,
+        use_soa: bool = False,
+        lut_mode: str = "l1_8k",
+        split_k: int = 1,
+        num_sg: int = 2,
+        mt_per_sg: int = 1,
+    ) -> None:
+        super().__init__()
+        self.m = int(m)
+        self.n = int(n)
+        self.bpw = float(bpw)
+        self.soa: Optional[mx.array] = repack_lane_soa_mlx(packed, m, n, bpw) if use_soa else None
+        self.packed: Optional[mx.array] = None if use_soa else packed
+        self.row_alpha = row_alpha.astype(mx.float16)
+        self.lut = lut.astype(mx.float16)
+        self.paired_lut: Optional[mx.array] = None
+        self.basis_left = basis_left
+        self.basis_right = basis_right
+        self.bias = bias
+        self.lut_mode = str(lut_mode)
+        self.split_k = int(split_k)
+        self.num_sg = int(num_sg)
+        self.mt_per_sg = int(mt_per_sg)
+        if use_soa and lut_mode == "paired":
+            self.paired_lut = build_paired_lut_200(self.lut) if round(self.bpw, 2) == 2.0 else build_paired_lut_300(self.lut)
+
+    def __call__(
+        self,
+        x: mx.array,
+        apply_right: bool = True,
+        apply_left: bool = True,
+    ) -> mx.array:
+        out_dtype = x.dtype
+        x_in = self.basis_right.apply_last(x, out_dtype=mx.float32) if (apply_right and self.basis_right is not None) else x
+        y_rot = cquant_linear_rot(
+            x_in,
+            packed=self.packed,
+            soa=self.soa,
+            lut=self.lut,
+            row_alpha=self.row_alpha,
+            m=self.m,
+            n=self.n,
+            bpw=self.bpw,
+            lut_mode=self.lut_mode,
+            paired_lut=self.paired_lut,
+            split_k=self.split_k,
+            num_sg=self.num_sg,
+            mt_per_sg=self.mt_per_sg,
+        )
+        if apply_left and self.basis_left is not None:
+            y = self.basis_left.apply_last_inv(y_rot, out_dtype=out_dtype)
+        else:
+            y = y_rot.astype(out_dtype)
+        if self.bias is not None:
+            y = y + self.bias.astype(out_dtype)
+        return y
+
+
+class Qwen4QuantEmbedding(nn.Module):
+    """Sparse 2.00 bpw row256 token embedding (`248,320 x 2,048`, 512 B/token)."""
+
+    def __init__(
+        self,
+        packed: mx.array,
+        row_alpha: mx.array,
+        lut: mx.array,
+        hidden_size: int = 2048,
+        seed: int = EMBED_SEED,
+    ) -> None:
+        super().__init__()
+        self.packed = packed
+        self.row_alpha = row_alpha.astype(mx.float16)
+        self.lut = lut.astype(mx.float16)
+        self.hidden_size = int(hidden_size)
+        self.basis = get_qwen4_basis(self.hidden_size, seed)
+
+    def __call__(self, input_ids: mx.array) -> mx.array:
+        y_rot = embed_lookup_cquant_200_mlx(self.packed, self.lut, self.row_alpha, input_ids, self.hidden_size)
+        return self.basis.apply_last_inv(y_rot, out_dtype=mx.bfloat16)
+
+
+class Qwen4QuantLMHead(nn.Module):
+    """3.00 bpw input-rotated LM head (`248,320 x 2,048`), right-only Basis `seed=9502`."""
+
+    def __init__(
+        self,
+        packed: mx.array,
+        row_alpha: mx.array,
+        lut: mx.array,
+        vocab_size: int = 248320,
+        hidden_size: int = 2048,
+        seed: int = LM_HEAD_SEED,
+        use_soa: bool = False,
+        lut_mode: str = "l1_8k",
+        num_sg: int = 4,
+        mt_per_sg: int = 1,
+    ) -> None:
+        super().__init__()
+        self.vocab_size = int(vocab_size)
+        self.hidden_size = int(hidden_size)
+        self.basis_right = get_qwen4_basis(self.hidden_size, seed)
+        self.proj = Qwen4QuantLinear(
+            m=self.vocab_size,
+            n=self.hidden_size,
+            bpw=3.0,
+            packed=packed,
+            row_alpha=row_alpha,
+            lut=lut,
+            basis_left=None,
+            basis_right=self.basis_right,
+            use_soa=use_soa,
+            lut_mode=lut_mode,
+            split_k=1,
+            num_sg=num_sg,
+            mt_per_sg=mt_per_sg,
+        )
+
+    def __call__(self, x: mx.array) -> mx.array:
+        # For large prefill (B*T > 8), chunk vocab to keep temp BF16 matrix < 128 MB
+        b_tot = x.size // self.hidden_size
+        if b_tot <= 8:
+            return self.proj(x, apply_right=True, apply_left=False)
+        orig_shape = x.shape
+        x_rot = self.basis_right.apply_last(x.reshape(b_tot, self.hidden_size), out_dtype=mx.bfloat16)
+        chunk_v = 31040  # 248320 / 8, multiple of 16
+        n_tiles_per_chunk = (chunk_v // 16) * (self.hidden_size // 16)
+        outs = []
+        for i in range(0, self.vocab_size, chunk_v):
+            v1 = min(i + chunk_v, self.vocab_size)
+            cv = v1 - i
+            if self.proj.soa is not None:
+                mt0 = i // 16
+                mt1 = v1 // 16
+                q_blk = unpack_soa_to_dense_mlx(
+                    self.proj.soa[mt0:mt1], self.proj.lut, cv, self.hidden_size, 3.0, out_dtype=mx.bfloat16
+                )
+            else:
+                t0 = (i // 16) * (self.hidden_size // 16)
+                t1 = t0 + (cv // 16) * (self.hidden_size // 16)
+                assert self.proj.packed is not None
+                q_blk = unpack_cquant_to_dense_mlx(
+                    self.proj.packed[t0:t1], self.proj.lut, cv, self.hidden_size, 3.0, out_dtype=mx.bfloat16
+                )
+            y_blk = mx.matmul(x_rot, q_blk.T).astype(mx.float32) * self.proj.row_alpha[i:v1].astype(mx.float32)
+            outs.append(y_blk.astype(mx.bfloat16))
+        return mx.concatenate(outs, axis=-1).reshape(*orig_shape[:-1], self.vocab_size)
+
+
+# ==============================================================================
+# 3. HyperConnection (4-Stream Rank-256 Gated Residual)
+# ==============================================================================
+
+
+class Qwen4GatedResidual(nn.Module):
+    """4-stream rank-256 HyperConnection matching `Qwen4ExpTextGatedResidual`."""
+
+    def __init__(self, config: CoastlineQwen4Config, use_combine: bool = True) -> None:
+        super().__init__()
+        self.hc_count = int(config.hc_count)
+        self.hidden_size = int(config.hidden_size)
+        self.hc_hidden_size = self.hc_count * self.hidden_size
+        self.hc_norm = Qwen4ZeroCenteredRMSNorm(self.hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
+        self.input_mix_weight_down: Optional[Qwen4QuantLinear] = None
+        self.input_mix_weight_up: Optional[Qwen4QuantLinear] = None
+        self.block_inject_weight: Optional[mx.array] = None  # (4, 8192) BF16
+        self.use_combine = bool(use_combine)
+        self.use_fused_hc = False
+        self.use_megakernel_hc = False
+        self._eps_mx = mx.array([config.rms_norm_eps], dtype=mx.float32)
+        self.basis_8192_r = get_qwen4_basis(self.hc_hidden_size, BACKBONE_RIGHT_SEED)
+        self.basis_8192_l = get_qwen4_basis(self.hc_hidden_size, BACKBONE_LEFT_SEED)
+        self.basis_256_l = get_qwen4_basis(int(config.hc_lowrank), BACKBONE_LEFT_SEED)
+        self.basis_256_r = get_qwen4_basis(int(config.hc_lowrank), BACKBONE_RIGHT_SEED)
+
+    def __call__(self, hyper_input: mx.array):
+        B, T, _ = hyper_input.shape
+        assert self.input_mix_weight_down is not None and self.input_mix_weight_up is not None
+
+        if self.use_fused_hc and B == 1 and T == 1:
+            normed, normed_rot, inj_w = fused_hc_prologue_8192(
+                hyper_input,
+                self.hc_norm.weight_plus_1,
+                self.basis_8192_r.signs,
+                self.hc_norm.eps,
+                self.block_inject_weight if self.use_combine else None,
+            )
+            down_rot = self.input_mix_weight_down(normed_rot, apply_right=False, apply_left=False)
+            mid_rot = fused_hc_mid_rht256_silu_rht256(down_rot, self.basis_256_l.signs, self.basis_256_r.signs)
+            up_rot = self.input_mix_weight_up(mid_rot, apply_right=False, apply_left=False)
+            mixed = fused_hc_epilogue_rht8192_mix(up_rot, normed, self.basis_8192_l.signs)
+            if not self.use_combine:
+                return mixed
+            return mixed, hyper_input, inj_w
+
+        normed = self.hc_norm(hyper_input)
+        down = nn.silu(self.input_mix_weight_down(normed).astype(mx.float32) / float(self.hc_count)).astype(hyper_input.dtype)
+        up = mx.sigmoid(self.input_mix_weight_up(down).astype(mx.float32)).astype(hyper_input.dtype)
+        up_4 = up.reshape(B, T, self.hc_count, self.hidden_size)
+        normed_4 = normed.reshape(B, T, self.hc_count, self.hidden_size)
+        mixed = mx.mean(up_4 * normed_4, axis=-2)
+        if not self.use_combine:
+            return mixed
+        assert self.block_inject_weight is not None
+        inj_logits = mx.matmul(normed, self.block_inject_weight.T).astype(mx.float32) / float(self.hc_count)
+        inj_w = (2.0 * mx.sigmoid(inj_logits)).astype(hyper_input.dtype)
+        return mixed, hyper_input, inj_w
+
+
+# ==============================================================================
+# 4. Layer-2 PLE & Q4_0 Engram (Zero-Copy Metal mmap OR CPU np.memmap)
+# ==============================================================================
+
+
+def _shift_right_ignore_eos_np(token_ids: np.ndarray, shift: int, eos_id: int) -> np.ndarray:
+    """Bit-exact NumPy mirror of `Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos`."""
+    if shift == 0:
+        return token_ids
+    B, L = token_ids.shape
+    pos = np.arange(L, dtype=np.int64)
+    eos_pos = np.where(token_ids == eos_id, pos[None, :], -1)
+    prev_eos_inc = np.maximum.accumulate(eos_pos, axis=1)
+    prev_eos = np.concatenate([np.full((B, 1), -1, dtype=np.int64), prev_eos_inc[:, :-1]], axis=1)
+    seg_start = prev_eos + 1
+    pos_in_seg = pos[None, :] - seg_start
+    src_pos = pos - shift
+    gather_pos = np.maximum(src_pos, 0)[None, :]
+    shifted = np.take_along_axis(token_ids, np.broadcast_to(gather_pos, (B, L)), axis=1)
+    valid = (pos_in_seg >= shift) & (src_pos[None, :] >= 0)
+    return np.where(valid, shifted, eos_id)
+
+
+class Qwen4Q4_0EngramTable:
+    """Zero-duplication Q4_0 Layer-2 Engram backing store (`metal_nocopy` or `cpu_mmap`)."""
+
+    def __init__(self, safetensors_path: str | Path, mode: str = "cpu_mmap") -> None:
+        self.path = Path(safetensors_path)
+        self.mode = str(mode)
+        assert self.mode in ("cpu_mmap", "metal_nocopy")
+        self.q_packed_mx: Optional[mx.array] = None
+        self.scales_mx: Optional[mx.array] = None
+        self.q_packed_mm: Optional[np.memmap] = None
+        self.scales_mm: Optional[np.memmap] = None
+
+        if self.mode == "metal_nocopy":
+            tensors = mx.load(str(self.path))
+            self.q_packed_mx = tensors["q_packed"]
+            self.scales_mx = tensors["scales"]
+        else:
+            # Parse safetensors header and create zero-copy numpy memmap (0 bytes in Metal buffer tables!)
+            with open(self.path, "rb") as f:
+                hdr_len = int.from_bytes(f.read(8), "little")
+                hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+            data_offset = 8 + hdr_len
+            qp_info = hdr["q_packed"]
+            sc_info = hdr["scales"]
+            self.q_packed_mm = np.memmap(
+                self.path,
+                dtype=np.uint8,
+                mode="r",
+                offset=data_offset + int(qp_info["data_offsets"][0]),
+                shape=tuple(qp_info["shape"]),
+            )
+            self.scales_mm = np.memmap(
+                self.path,
+                dtype=np.float16,
+                mode="r",
+                offset=data_offset + int(sc_info["data_offsets"][0]),
+                shape=tuple(sc_info["shape"]),
+            )
+
+    def gather(self, indices_np: np.ndarray) -> mx.array:
+        """Gather `(B, T, 16)` int64 row indices -> `(B, T, 2048)` BF16."""
+        orig_shape = indices_np.shape  # (B, T, 16)
+        flat_idx = indices_np.reshape(-1)
+        if self.mode == "metal_nocopy":
+            assert self.q_packed_mx is not None and self.scales_mx is not None
+            idx_mx = mx.array(flat_idx.astype(np.uint32))
+            y = q4_0_engram_gather_mlx(self.q_packed_mx, self.scales_mx, idx_mx, out_dtype=mx.bfloat16)
+            return y.reshape(*orig_shape[:-1], orig_shape[-1] * 128)
+        else:
+            assert self.q_packed_mm is not None and self.scales_mm is not None
+            p_sel = np.ascontiguousarray(self.q_packed_mm[flat_idx])  # (N, 4, 16) uint8
+            s_sel = np.ascontiguousarray(self.scales_mm[flat_idx])    # (N, 4) fp16
+            # Fast vectorized CPU dequant (for T=1, N=16 rows = 1,152 bytes -> ~5 us!)
+            lo = (p_sel & 0x0F).astype(np.int16) - 8
+            hi = (p_sel >> 4).astype(np.int16) - 8
+            q_int = np.stack((lo, hi), axis=-1).reshape(-1, 4, 32)
+            y_f32 = q_int.astype(np.float32) * s_sel.astype(np.float32)[..., None]
+            return mx.array(y_f32.reshape(*orig_shape[:-1], orig_shape[-1] * 128)).astype(mx.bfloat16)
+
+
+class Qwen4PLELayer(nn.Module):
+    """Layer-2 Per-Layer Embedding (PLE) with Q4_0 Engram & dilated short conv1d."""
+
+    def __init__(self, config: CoastlineQwen4Config, engram_table: Optional[Qwen4Q4_0EngramTable] = None) -> None:
+        super().__init__()
+        self.hidden_size = int(config.hidden_size)
+        self.hc_count = int(config.hc_count)
+        self.hc_hidden_size = self.hidden_size * self.hc_count
+        self.ngram_size = int(config.ngram_size)
+        self.context_len = self.ngram_size - 1  # 2
+        self.heads_per_ngram = int(config.heads_per_ngram)
+        self.eos_id = config.eos_id_int
+        self.conv_kernel_size = int(config.ple_conv_kernel_size)  # 4
+        self.conv_dilation = self.ngram_size  # 3
+        self.short_conv_state_len = (self.conv_kernel_size - 1) * self.conv_dilation  # 9
+
+        self.engram_table = engram_table
+        self.layer_multipliers_np: Optional[np.ndarray] = None
+        self.vocab_sizes_np: Optional[np.ndarray] = None
+        self.offsets_np: Optional[np.ndarray] = None
+        self.layer_multipliers_mx: Optional[mx.array] = None
+        self.vocab_sizes_mx: Optional[mx.array] = None
+        self.offsets_mx: Optional[mx.array] = None
+
+        self.key_proj: Optional[Qwen4QuantLinear] = None
+        self.value_proj: Optional[Qwen4QuantLinear] = None
+        self.norm_key = Qwen4ZeroCenteredRMSNorm(self.hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
+        self.norm_query = Qwen4ZeroCenteredRMSNorm(self.hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
+        self.norm_conv = Qwen4ZeroCenteredRMSNorm(self.hc_hidden_size, group_size=self.hidden_size, eps=config.rms_norm_eps)
+        # Depthwise conv1d weight: (8192, 4) BF16
+        self.conv_weight_2d = mx.zeros((self.hc_hidden_size, self.conv_kernel_size), dtype=mx.bfloat16)
+
+    def compute_ngram_ids(self, input_ids_np: np.ndarray, ple_cache: Optional[Dict[str, Any]]) -> np.ndarray:
+        """Compute `(B, T, 16)` Engram row indices purely from `input_ids` + 2-token history."""
+        B, T = input_ids_np.shape
+        ids = input_ids_np.astype(np.int64)
+        if ple_cache is not None and ple_cache.get("ngram_ctx") is not None:
+            prev_ctx = ple_cache["ngram_ctx"]
+        else:
+            prev_ctx = np.full((B, self.context_len), self.eos_id, dtype=np.int64)
+
+        history = np.concatenate([prev_ctx, ids], axis=-1)
+        if ple_cache is not None:
+            ple_cache["ngram_ctx"] = history[:, -self.context_len:].copy()
+            ple_cache["ngram_ctx_mx"] = mx.array(ple_cache["ngram_ctx"], dtype=mx.int64)
+
+        shifted = [_shift_right_ignore_eos_np(history, s, self.eos_id) for s in range(self.ngram_size)]
+        assert self.layer_multipliers_np is not None and self.vocab_sizes_np is not None and self.offsets_np is not None
+        m = self.layer_multipliers_np
+        blocks = []
+        for ng in range(2, self.ngram_size + 1):
+            s0 = (ng - 2) * self.heads_per_ngram
+            s1 = s0 + self.heads_per_ngram
+            mixed = shifted[0] * m[0]
+            for pos in range(1, ng):
+                mixed = np.bitwise_xor(mixed, shifted[pos] * m[pos])
+            vs = self.vocab_sizes_np[s0:s1].reshape(1, 1, -1)
+            off = self.offsets_np[s0:s1].reshape(1, 1, -1)
+            blocks.append(np.mod(mixed[..., None], vs) + off)
+        return np.concatenate(blocks, axis=-1)[:, -T:, :]
+
+    def compute_ngram_ids_gpu_t1(self, cur_tok_mx: mx.array, ple_cache: Optional[Dict[str, Any]]) -> mx.array:
+        """Zero-sync pure-GPU T=1 n-gram index computation for pipelined `metal_nocopy` decode!"""
+        t0 = cur_tok_mx.reshape(1).astype(mx.int64)
+        eos = mx.array([self.eos_id], dtype=mx.int64)
+        if ple_cache is not None and ple_cache.get("ngram_ctx_mx") is not None:
+            ctx = ple_cache["ngram_ctx_mx"].reshape(2)  # [t_{-2}, t_{-1}]
+            t_m2, t_m1 = ctx[0:1], ctx[1:2]
+        else:
+            t_m2, t_m1 = eos, eos
+        if ple_cache is not None:
+            ple_cache["ngram_ctx_mx"] = mx.concatenate([t_m1, t0], axis=0)[None, :]
+
+        # Exact _shift_right_ignore_eos for [t_m2, t_m1, t0] at position 2:
+        # s0 = t0; s1 = eos if (t_m1 == eos) else t_m1; s2 = eos if (t_m1 == eos or t_m2 == eos) else t_m2
+        m1_is_eos = (t_m1 == eos)
+        m2_is_eos = (t_m2 == eos) | m1_is_eos
+        s0 = t0
+        s1 = mx.where(m1_is_eos, eos, t_m1)
+        s2 = mx.where(m2_is_eos, eos, t_m2)
+
+        assert self.layer_multipliers_mx is not None and self.vocab_sizes_mx is not None and self.offsets_mx is not None
+        m = self.layer_multipliers_mx
+        p0 = s0 * m[0]
+        p1 = s1 * m[1]
+        p2 = s2 * m[2]
+        mix2 = mx.bitwise_xor(p0, p1)
+        mix3 = mx.bitwise_xor(mix2, p2)
+        # Non-negative modulo matching Python/PyTorch remainder on int64
+        vs2 = self.vocab_sizes_mx[:8]
+        off2 = self.offsets_mx[:8]
+        vs3 = self.vocab_sizes_mx[8:16]
+        off3 = self.offsets_mx[8:16]
+        r2 = mx.remainder(mix2, vs2)
+        r2 = mx.where(r2 < 0, r2 + vs2, r2) + off2
+        r3 = mx.remainder(mix3, vs3)
+        r3 = mx.where(r3 < 0, r3 + vs3, r3) + off3
+        return mx.concatenate([r2, r3], axis=0).astype(mx.uint32)
+
+    def _short_conv(self, x: mx.array, ple_cache: Optional[Dict[str, Any]]) -> mx.array:
+        """Dilated depthwise causal conv1d (`k=4, d=3, state_len=9`) + SiLU."""
+        B, T, C = x.shape
+        if ple_cache is not None and ple_cache.get("conv_state") is not None:
+            state = ple_cache["conv_state"]
+        else:
+            state = mx.zeros((B, self.short_conv_state_len, C), dtype=x.dtype)
+
+        full = mx.concatenate([state, x], axis=1)  # (B, 9 + T, C)
+        if ple_cache is not None:
+            ple_cache["conv_state"] = full[:, -self.short_conv_state_len:, :]
+
+        # Exact dilated conv: sum_{j=0..3} full[:, t + j*3, :] * w[:, j]
+        w = self.conv_weight_2d.astype(x.dtype)  # (C, 4)
+        if T == 1:
+            acc = (
+                full[:, 0, :] * w[:, 0]
+                + full[:, 3, :] * w[:, 1]
+                + full[:, 6, :] * w[:, 2]
+                + full[:, 9, :] * w[:, 3]
+            )
+            return nn.silu(acc.astype(mx.float32)).astype(x.dtype)[:, None, :]
+
+        acc = (
+            full[:, 0:T, :] * w[:, 0]
+            + full[:, 3 : 3 + T, :] * w[:, 1]
+            + full[:, 6 : 6 + T, :] * w[:, 2]
+            + full[:, 9 : 9 + T, :] * w[:, 3]
+        )
+        return nn.silu(acc.astype(mx.float32)).astype(x.dtype)
+
+    def __call__(
+        self,
+        hidden_states: mx.array,
+        embeddings: mx.array,
+        ple_cache: Optional[Dict[str, Any]] = None,
+    ) -> mx.array:
+        B, T, _ = hidden_states.shape
+        assert self.key_proj is not None and self.value_proj is not None
+        if B == 1 and T == 1 and getattr(self, "use_fused_ple", False) and self.conv_weight_2d is not None:
+            key_raw = self.key_proj(embeddings)
+            value = self.value_proj(embeddings)
+            state = ple_cache["conv_state"] if (ple_cache is not None and ple_cache.get("conv_state") is not None) else mx.zeros((1, self.short_conv_state_len, self.hc_hidden_size), dtype=hidden_states.dtype)
+            eps_mx = getattr(self, "_eps_mx", None)
+            if eps_mx is None:
+                eps_mx = mx.array([self.norm_key.eps], dtype=mx.float32)
+                self._eps_mx = eps_mx
+            out_h, new_state = fused_ple_gate_conv_t1(
+                hidden_states, key_raw, value,
+                self.norm_key.weight_plus_1, self.norm_query.weight_plus_1, self.norm_conv.weight_plus_1,
+                state, self.conv_weight_2d, eps_mx,
+            )
+            if ple_cache is not None:
+                ple_cache["conv_state"] = new_state
+            return out_h
+        key_normed = self.norm_key(self.key_proj(embeddings)).reshape(B, T, self.hc_count, self.hidden_size)
+        value = self.value_proj(embeddings)
+        query_normed = self.norm_query(hidden_states).reshape(B, T, self.hc_count, self.hidden_size)
+
+        gate = mx.sum(key_normed.astype(mx.float32) * query_normed.astype(mx.float32), axis=-1, keepdims=True) / math.sqrt(float(self.hidden_size))
+        gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
+        gated_value = (mx.sigmoid(gate) * value.astype(mx.float32)[:, :, None, :]).astype(hidden_states.dtype)
+        gated_flat = gated_value.reshape(B, T, self.hc_hidden_size)
+        gated_normed = self.norm_conv(gated_flat)
+        return gated_flat + self._short_conv(gated_normed, ple_cache)
+
+
+# ==============================================================================
+# 5. GatedDeltaNet (30 Layers) & Qwen Sparse Attention (10 Layers)
+# ==============================================================================
+
+
+class Qwen4GatedDeltaNet(nn.Module):
+    """Qwen4 GatedDeltaNet (`30` layers, BF16 `in_proj_a`/`b`, `sigmoid` gated RMSNorm)."""
+
+    def __init__(self, config: CoastlineQwen4Config) -> None:
+        super().__init__()
+        self.hidden_size = int(config.hidden_size)
+        self.num_k_heads = int(config.linear_num_key_heads)
+        self.head_k_dim = int(config.linear_key_head_dim)
+        self.num_v_heads = int(config.linear_num_value_heads)
+        self.head_v_dim = int(config.linear_value_head_dim)
+        self.conv_kernel_size = int(config.linear_conv_kernel_dim)
+        self.key_dim = self.num_k_heads * self.head_k_dim
+        self.value_dim = self.num_v_heads * self.head_v_dim
+        self.conv_dim = self.key_dim * 2 + self.value_dim
+
+        self.in_proj_qkv: Optional[Qwen4QuantLinear] = None
+        self.in_proj_z: Optional[Qwen4QuantLinear] = None
+        self.out_proj: Optional[Qwen4QuantLinear] = None
+
+        # Protected BF16 decay gates (also fused [64, 2048] for 1-launch B=1 decode)
+        self.in_proj_a_weight = mx.zeros((self.num_v_heads, self.hidden_size), dtype=mx.bfloat16)
+        self.in_proj_b_weight = mx.zeros((self.num_v_heads, self.hidden_size), dtype=mx.bfloat16)
+        self.in_proj_ab_weight: Optional[mx.array] = None
+        self.basis_out_in = get_qwen4_basis(self.value_dim, BACKBONE_RIGHT_SEED)
+
+        self.conv_weight = mx.zeros((self.conv_dim, self.conv_kernel_size, 1), dtype=mx.bfloat16)
+        self._conv_weight_2d: Optional[mx.array] = None
+        self.A_log = mx.zeros((self.num_v_heads,), dtype=mx.float32)
+        self.dt_bias = mx.ones((self.num_v_heads,), dtype=mx.float32)
+        self.norm = Qwen4RMSNormGated(self.head_v_dim, eps=config.rms_norm_eps, activation=config.output_gate_type)
+        self.basis_in = get_qwen4_basis(self.hidden_size, BACKBONE_RIGHT_SEED)
+
+    def set_conv_weight(self, w: mx.array) -> None:
+        if w.shape[-1] != 1 and w.shape[1] == 1:
+            w = mx.moveaxis(w, 2, 1)
+        self.conv_weight = mx.contiguous(w.astype(mx.bfloat16))
+        self._conv_weight_2d = mx.contiguous(self.conv_weight[:, :, 0])
+
+    def __call__(
+        self,
+        hidden_states: mx.array,
+        cache: Optional[ArraysCache] = None,
+        use_fused: bool = True,
+        return_rot: bool = False,
+    ) -> mx.array:
+        B, L, _ = hidden_states.shape
+        assert self.in_proj_qkv is not None and self.in_proj_z is not None and self.out_proj is not None
+
+        # Share input Basis_2048 once across in_proj_qkv and in_proj_z!
+        x_rot = self.basis_in.apply_last(hidden_states, out_dtype=mx.float32 if B * L <= 8 else mx.bfloat16)
+        mixed_qkv = self.in_proj_qkv(x_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
+        z = self.in_proj_z(x_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype).reshape(
+            B, L, self.num_v_heads, self.head_v_dim
+        )
+        if self.in_proj_ab_weight is not None and B * L == 1:
+            ab = mx.matmul(hidden_states, self.in_proj_ab_weight.T)
+            a, b = ab[..., : self.num_v_heads], ab[..., self.num_v_heads :]
+        else:
+            a = mx.matmul(hidden_states, self.in_proj_a_weight.T)
+            b = mx.matmul(hidden_states, self.in_proj_b_weight.T)
+
+        n_keep = self.conv_kernel_size - 1
+        conv_state = cache[0] if (cache is not None and cache[0] is not None) else mx.zeros((B, n_keep, self.conv_dim), dtype=mixed_qkv.dtype)
+        state = cache[1] if cache is not None else None
+
+        if use_fused and L == 1 and self._conv_weight_2d is not None:
+            q_in, k_in, v, g, beta, new_conv_state = fused_gdn_pre_delta_decode(
+                mixed_qkv, a, b, conv_state, self._conv_weight_2d, self.A_log, self.dt_bias,
+                key_dim=self.key_dim, value_dim=self.value_dim,
+                num_k_heads=self.num_k_heads, head_k_dim=self.head_k_dim,
+                num_v_heads=self.num_v_heads, head_v_dim=self.head_v_dim,
+            )
+            if cache is not None:
+                cache[0] = new_conv_state
+            if state is None:
+                state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
+            out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
+        elif use_fused and 2 <= L <= 8 and self._conv_weight_2d is not None:
+            q_in, k_in, v, g, beta, conv_input = fused_gdn_pre_delta_multi(
+                mixed_qkv, a, b, conv_state, self._conv_weight_2d, self.A_log, self.dt_bias,
+                key_dim=self.key_dim, value_dim=self.value_dim,
+                num_k_heads=self.num_k_heads, head_k_dim=self.head_k_dim,
+                num_v_heads=self.num_v_heads, head_v_dim=self.head_v_dim,
+            )
+            if cache is not None:
+                cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+            if state is None:
+                state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
+            out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
+        else:
+            conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+            if cache is not None:
+                cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+            conv_out = nn.silu(mx.conv1d(conv_input, self.conv_weight, groups=self.conv_dim))
+            q_flat, k_flat, v_flat = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
+            q = q_flat.reshape(B, L, self.num_k_heads, self.head_k_dim)
+            k = k_flat.reshape(B, L, self.num_k_heads, self.head_k_dim)
+            v = v_flat.reshape(B, L, self.num_v_heads, self.head_v_dim)
+
+            q_f = q.astype(mx.float32)
+            q_in = ((q_f * mx.rsqrt(mx.sum(q_f * q_f, axis=-1, keepdims=True) + 1e-6)) * (self.head_k_dim ** -0.5)).astype(v.dtype)
+            k_f = k.astype(mx.float32)
+            k_in = (k_f * mx.rsqrt(mx.sum(k_f * k_f, axis=-1, keepdims=True) + 1e-6)).astype(v.dtype)
+
+            g = mx.exp(-mx.exp(self.A_log) * nn.softplus(a.astype(mx.float32) + self.dt_bias))
+            beta = mx.sigmoid(b.astype(mx.float32))
+            if state is None:
+                state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
+            out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
+
+        if cache is not None:
+            cache[1] = new_state
+
+        if use_fused and B == 1 and L == 1 and self.value_dim == 4096:
+            out_rot = fused_gdn_norm_sigmoid_rht4096(
+                out, z, self.norm.weight, self.basis_out_in.signs, eps=self.norm.eps
+            )
+            if return_rot:
+                return self.out_proj(out_rot, apply_right=False, apply_left=False)
+            return self.out_proj(out_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
+
+        out = self.norm(out, z).reshape(B, L, self.value_dim)
+        return self.out_proj(out, apply_right=True, apply_left=True)
+
+
+class Qwen4Attention(nn.Module):
+    """Qwen4 QSA Full Attention (`10` layers, `16Q/2KV`, `head_dim=256`, `rotary_dim=64`, QSA indexer)."""
+
+    def __init__(self, config: CoastlineQwen4Config) -> None:
+        super().__init__()
+        self.hidden_size = int(config.hidden_size)
+        self.num_heads = int(config.num_attention_heads)
+        self.num_kv_heads = int(config.num_key_value_heads)
+        self.head_dim = int(config.head_dim)
+        self.rotary_dim = int(config.rotary_dim)
+        self.rope_theta = float(config.rope_theta)
+        self.scale = float(self.head_dim ** -0.5)
+
+        self.q_proj: Optional[Qwen4QuantLinear] = None
+        self.k_proj: Optional[Qwen4QuantLinear] = None
+        self.v_proj: Optional[Qwen4QuantLinear] = None
+        self.o_proj: Optional[Qwen4QuantLinear] = None
+
+        self.q_norm = Qwen4ZeroCenteredRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = Qwen4ZeroCenteredRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.basis_in = get_qwen4_basis(self.hidden_size, BACKBONE_RIGHT_SEED)
+        self.basis_out_in = get_qwen4_basis(self.num_heads * self.head_dim, BACKBONE_RIGHT_SEED)
+
+        # QSA Indexer (BF16)
+        self.idx_n_heads = int(config.indexer_n_heads)
+        self.idx_kv_heads = int(config.indexer_kv_heads)
+        self.idx_head_dim = int(config.indexer_head_dim)
+        self.idx_budget = int(config.indexer_budget)
+        self.idx_compress = int(config.indexer_compress_ratio)
+        self.idx_block_topk = self.idx_budget // self.idx_compress  # 512
+        self.index_qk_weight = mx.zeros(((self.idx_n_heads + self.idx_kv_heads) * self.idx_head_dim, self.hidden_size), dtype=mx.bfloat16)
+        self.idx_q_norm = Qwen4ZeroCenteredRMSNorm(self.idx_head_dim, eps=config.rms_norm_eps)
+        self.idx_k_norm = Qwen4ZeroCenteredRMSNorm(self.idx_head_dim, eps=config.rms_norm_eps)
+
+    def _compute_qsa_mask(
+        self,
+        hidden_states: mx.array,
+        offset: int,
+        kv_len: int,
+        idx_cache: Optional[Dict[str, Any]],
+        raw_k_precomputed: Optional[mx.array] = None,
+    ) -> Optional[mx.array]:
+        """Exact QSA block indexer. Fast-paths when `kv_len <= indexer_budget` (all blocks selected!)."""
+        B, L, _ = hidden_states.shape
+        # Always update raw_keys cache if context may grow > 2048
+        k_start = self.idx_n_heads * self.idx_head_dim
+        raw_k_cur = raw_k_precomputed if raw_k_precomputed is not None else mx.matmul(hidden_states, self.index_qk_weight[k_start:].T)  # (B, L, 128)
+        if idx_cache is not None:
+            prev_k = idx_cache.get("raw_keys")
+            raw_keys = mx.concatenate([prev_k, raw_k_cur], axis=1) if prev_k is not None else raw_k_cur
+            idx_cache["raw_keys"] = raw_keys
+        else:
+            raw_keys = raw_k_cur
+
+        # Mathematically exact fast path: when kv_len <= 2048, num_complete_blocks <= 512 == block_topk!
+        if kv_len <= self.idx_budget:
+            return None
+
+        # Full QSA sparse block selection for kv_len > 2048
+        idx_q = mx.matmul(hidden_states, self.index_qk_weight[:k_start].T).reshape(B, L, self.idx_n_heads, self.idx_head_dim)
+        idx_q = self.idx_q_norm(idx_q).transpose(0, 2, 1, 3)
+        idx_q = mx.fast.rope(idx_q, dims=self.rotary_dim, traditional=False, base=self.rope_theta, scale=1.0, offset=offset)
+        idx_q = idx_q.transpose(0, 2, 1, 3)  # (B, L, 4, 128)
+
+        n_blocks = kv_len // self.idx_compress
+        blk_k = raw_keys[:, : n_blocks * self.idx_compress, :].reshape(B, n_blocks, self.idx_compress, self.idx_head_dim)
+        pooled_k = self.idx_k_norm(mx.mean(blk_k.astype(mx.float32), axis=2).astype(raw_keys.dtype))
+        # Apply RoPE at block start positions 0, 4, 8, ...
+        # Note: scale=compress_ratio gives positions 0, 4, 8, ... for block indices 0, 1, 2, ...!
+        pooled_k = mx.fast.rope(
+            pooled_k[:, None, :, :],
+            dims=self.rotary_dim,
+            traditional=False,
+            base=self.rope_theta,
+            scale=float(self.idx_compress),
+            offset=0,
+        )[:, 0, :, :]  # (B, n_blocks, 128)
+
+        # Scores: (B, L, n_blocks)
+        scores = mx.matmul(idx_q.astype(mx.float32), pooled_k.astype(mx.float32)[:, None, :, :].swapaxes(-1, -2))
+        scores = mx.sum(mx.maximum(scores, 0.0), axis=2) / math.sqrt(float(self.idx_head_dim))
+
+        # Causal mask on blocks + top-k selection per query
+        q_pos = mx.arange(offset, offset + L, dtype=mx.int32)[:, None]
+        blk_end = (mx.arange(n_blocks, dtype=mx.int32) + 1) * self.idx_compress - 1
+        scores = mx.where(blk_end[None, :] <= q_pos, scores, -1e9)
+
+        # Select top `block_topk` blocks via argpartition
+        k_sel = min(self.idx_block_topk, n_blocks)
+        top_blk = mx.argpartition(-scores, kth=k_sel - 1, axis=-1)[..., :k_sel]  # (B, L, k_sel)
+        # Build boolean token mask (B, 1, L, kv_len)
+        blk_mask = mx.zeros((B, L, n_blocks), dtype=mx.bool_)
+        # Scatter True at selected blocks
+        b_idx = mx.arange(B)[:, None, None]
+        l_idx = mx.arange(L)[None, :, None]
+        blk_mask = blk_mask.at[b_idx, l_idx, top_blk].add(True)
+        tok_mask = mx.repeat(blk_mask, self.idx_compress, axis=-1)
+        if n_blocks * self.idx_compress < kv_len:
+            tail = mx.ones((B, L, kv_len - n_blocks * self.idx_compress), dtype=mx.bool_)
+            tok_mask = mx.concatenate([tok_mask, tail], axis=-1)
+        # Combine with causal mask
+        k_pos = mx.arange(kv_len, dtype=mx.int32)[None, :]
+        causal = k_pos <= q_pos
+        return (tok_mask & causal[None, :, :])[:, None, :, :]
+
+    def __call__(
+        self,
+        hidden_states: mx.array,
+        mask: Optional[Any] = None,
+        cache: Optional[KVCache] = None,
+        idx_cache: Optional[Dict[str, Any]] = None,
+        use_fused: bool = True,
+        return_rot: bool = False,
+    ) -> mx.array:
+        B, L, _ = hidden_states.shape
+        assert self.q_proj is not None and self.k_proj is not None and self.v_proj is not None and self.o_proj is not None
+
+        # Share input Basis_2048 ONCE across q, k, v!
+        x_rot = self.basis_in.apply_last(hidden_states, out_dtype=mx.float32 if B * L <= 8 else mx.bfloat16)
+        raw_k_precomputed: Optional[mx.array] = None
+        q_out = self.q_proj(x_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
+        k_flat = self.k_proj(x_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
+        v_flat = self.v_proj(x_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
+
+        offset = cache.offset if cache is not None else 0
+        if use_fused and L == 1:
+            queries, keys, gate = fused_qknorm_rope_decode(
+                q_out, k_flat, self.q_norm.weight_plus_1, self.k_norm.weight_plus_1,
+                self.q_norm.eps, offset, rope_theta=self.rope_theta,
+                num_q_heads=self.num_heads, num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim, rotary_dim=self.rotary_dim,
+            )
+            values = v_flat.reshape(B, 1, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        elif use_fused and 2 <= L <= 8:
+            queries, keys, gate = fused_qknorm_rope_multi(
+                q_out, k_flat, self.q_norm.weight_plus_1, self.k_norm.weight_plus_1,
+                self.q_norm.eps, offset, rope_theta=self.rope_theta,
+                num_q_heads=self.num_heads, num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim, rotary_dim=self.rotary_dim,
+            )
+            values = v_flat.reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        else:
+            q_split = q_out.reshape(B, L, self.num_heads, self.head_dim * 2)
+            queries, gate = mx.split(q_split, 2, axis=-1)
+            gate = gate.reshape(B, L, self.num_heads * self.head_dim)
+            queries = self.q_norm(queries).transpose(0, 2, 1, 3)
+            keys = self.k_norm(k_flat.reshape(B, L, self.num_kv_heads, self.head_dim)).transpose(0, 2, 1, 3)
+            values = v_flat.reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+            queries = mx.fast.rope(queries, dims=self.rotary_dim, traditional=False, base=self.rope_theta, scale=1.0, offset=offset)
+            keys = mx.fast.rope(keys, dims=self.rotary_dim, traditional=False, base=self.rope_theta, scale=1.0, offset=offset)
+
+        if cache is not None:
+            keys, values = cache.update_and_fetch(keys, values)
+        kv_len = int(keys.shape[2])
+
+        qsa_mask = self._compute_qsa_mask(hidden_states, offset, kv_len, idx_cache, raw_k_precomputed=raw_k_precomputed)
+        eff_mask = qsa_mask if qsa_mask is not None else mask
+        attn = mx.fast.scaled_dot_product_attention(queries, keys, values, scale=self.scale, mask=eff_mask)
+        attn = attn.transpose(0, 2, 1, 3).reshape(B, L, self.num_heads * self.head_dim)
+        if use_fused and B == 1 and L == 1 and self.num_heads * self.head_dim == 4096:
+            attn_rot = fused_qsa_gate_rht4096(attn, gate, self.basis_out_in.signs)
+            if return_rot:
+                return self.o_proj(attn_rot, apply_right=False, apply_left=False)
+            return self.o_proj(attn_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
+        attn = (attn.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(hidden_states.dtype)
+        return self.o_proj(attn, apply_right=True, apply_left=True)
+
+
+# ==============================================================================
+# 6. Sparse MoE Block (256 Routed Experts + 1 Shared Expert)
+# ==============================================================================
+
+
+class Qwen4SparseMoeBlock(nn.Module):
+    """256-expert top-8 Coastline MoE (2.00 bpw gate/up + 3.00 bpw down, 8 LUT clusters) + 3.00 bpw shared expert."""
+
+    def __init__(self, config: CoastlineQwen4Config) -> None:
+        super().__init__()
+        self.num_experts = int(config.num_experts)
+        self.top_k = int(config.num_experts_per_tok)
+        self.hidden_size = int(config.hidden_size)
+        self.inter_size = int(config.moe_intermediate_size)
+        self.norm_topk_prob = bool(config.norm_topk_prob)
+
+        # Router & shared expert gate (BF16)
+        self.router_weight = mx.zeros((self.num_experts, self.hidden_size), dtype=mx.bfloat16)
+        self.shared_gate_weight = mx.zeros((1, self.hidden_size), dtype=mx.bfloat16)
+
+        # Shared expert (3.00 bpw Coastline)
+        self.shared_gate: Optional[Qwen4QuantLinear] = None
+        self.shared_up: Optional[Qwen4QuantLinear] = None
+        self.shared_down: Optional[Qwen4QuantLinear] = None
+
+        # Routed experts packed / SoA buffers
+        self.gate_packed: Optional[mx.array] = None  # (256, 4096, 64) uint8
+        self.up_packed: Optional[mx.array] = None
+        self.down_packed: Optional[mx.array] = None  # (256, 4096, 96) uint8
+        self.gate_soa: Optional[mx.array] = None
+        self.up_soa: Optional[mx.array] = None
+        self.down_soa: Optional[mx.array] = None
+
+        self.gate_alpha: Optional[mx.array] = None  # (256, 512) fp16
+        self.up_alpha: Optional[mx.array] = None
+        self.down_alpha: Optional[mx.array] = None  # (256, 2048) fp16
+
+        self.gate_luts: Optional[mx.array] = None  # (8, 4096) fp16
+        self.up_luts: Optional[mx.array] = None
+        self.down_luts: Optional[mx.array] = None
+        self.gate_paired_luts: Optional[mx.array] = None
+        self.up_paired_luts: Optional[mx.array] = None
+        self.down_paired_luts: Optional[mx.array] = None
+
+        self.gate_cid: Optional[mx.array] = None  # (256,) uint8
+        self.up_cid: Optional[mx.array] = None
+        self.down_cid: Optional[mx.array] = None
+        self.gate_cid_list: List[int] = []
+        self.up_cid_list: List[int] = []
+        self.down_cid_list: List[int] = []
+
+        # Shared Basiss across ALL 256 experts + shared expert!
+        self.basis_h_right = get_qwen4_basis(self.hidden_size, BACKBONE_RIGHT_SEED)
+        self.basis_h_left = get_qwen4_basis(self.hidden_size, BACKBONE_LEFT_SEED)
+        self.basis_i_left = get_qwen4_basis(self.inter_size, BACKBONE_LEFT_SEED)
+        self.basis_i_right = get_qwen4_basis(self.inter_size, BACKBONE_RIGHT_SEED)
+
+        self.use_indexed_moe = False
+        self.moe_lut_mode = "l1_8k"
+        self.moe_down_variant = "reduce"  # "reduce" (Variant A) or "2d" (Variant B)
+
+    def _shared_expert_forward_rot(self, x_raw: mx.array, x_rot: mx.array) -> Tuple[mx.array, mx.array]:
+        """Compute shared expert in H_2048-rotated output space + scalar gate (avoids 2nd inv_Basis_2048!)."""
+        assert self.shared_gate is not None and self.shared_up is not None and self.shared_down is not None
+        if x_raw.shape[0] == 1 and self.shared_gate.soa is not None and self.shared_up.soa is not None:
+            lm = self.shared_gate.lut_mode if (self.shared_gate.lut_mode != "paired" or self.shared_gate.paired_lut is not None) else "l1_8k"
+            if lm in ("tg_32k_4bank", "tg8k"):
+                lm = "l1_8k"
+            la = self.shared_gate.paired_lut if (lm == "paired" and self.shared_gate.paired_lut is not None) else self.shared_gate.lut
+            lb = self.shared_up.paired_lut if (lm == "paired" and self.shared_up.paired_lut is not None) else self.shared_up.lut
+            g_rot, u_rot = cquant_dual_gemv_300_soa(
+                x_rot,
+                self.shared_gate.soa, la, self.shared_gate.row_alpha,
+                self.shared_up.soa, lb, self.shared_up.row_alpha,
+                self.inter_size, self.hidden_size, lut_mode=lm, num_sg=1,
+            )
+        else:
+            g_rot = self.shared_gate(x_rot, apply_right=False, apply_left=False)
+            u_rot = self.shared_up(x_rot, apply_right=False, apply_left=False)
+        mid_rot = fused_moe_rht512_swiglu_rht512(
+            g_rot.astype(mx.float32),
+            u_rot.astype(mx.float32),
+            self.basis_i_left.signs,
+            self.basis_i_right.signs,
+            out_dtype=mx.float32 if x_raw.shape[0] <= 8 else mx.bfloat16,
+        )
+        sh_down_rot = self.shared_down(mid_rot, apply_right=False, apply_left=False).astype(mx.float32)
+        s_gate = mx.sigmoid(mx.matmul(x_raw, self.shared_gate_weight.T).astype(mx.float32))
+        return sh_down_rot, s_gate
+
+    def _shared_expert_forward(self, x_raw: mx.array, x_rot: mx.array) -> mx.array:
+        sh_down_rot, s_gate = self._shared_expert_forward_rot(x_raw, x_rot)
+        out = self.basis_h_left.apply_last_inv(sh_down_rot, out_dtype=x_raw.dtype)
+        return out * s_gate.astype(x_raw.dtype)
+
+    def __call__(self, hidden_states: mx.array) -> mx.array:
+        B, T, H = hidden_states.shape
+        N_tok = B * T
+        x_flat = hidden_states.reshape(N_tok, H)
+
+        # Rotate input ONCE for BOTH routed experts AND shared expert!
+        x_rot = self.basis_h_right.apply_last(x_flat, out_dtype=mx.float32 if N_tok <= 8 else mx.bfloat16)
+
+        # Fast single-token indexed MoE path (Rung 2+): combine routed + gated shared BEFORE single inv_Basis_2048!
+        if N_tok == 1 and self.use_indexed_moe and self.gate_soa is not None:
+            exp_ids, exp_w = fused_moe_router_topk8(x_flat, self.router_weight)
+            sh_down_rot, s_gate = self._shared_expert_forward_rot(x_flat, x_rot)
+
+            use_g_luts = self.gate_paired_luts if (self.moe_lut_mode == "paired" and self.gate_paired_luts is not None) else self.gate_luts
+            use_u_luts = self.up_paired_luts if (self.moe_lut_mode == "paired" and self.up_paired_luts is not None) else self.up_luts
+            use_d_luts = self.down_paired_luts if (self.moe_lut_mode == "paired" and self.down_paired_luts is not None) else self.down_luts
+            lm = self.moe_lut_mode if (self.moe_lut_mode != "paired" or self.gate_paired_luts is not None) else "l1_8k"
+
+            g_rot, u_rot = cquant_moe_indexed_gate_up_soa(
+                x_rot, exp_ids,
+                self.gate_soa, use_g_luts, self.gate_alpha, self.gate_cid,
+                self.up_soa, use_u_luts, self.up_alpha, self.up_cid,
+                lut_mode=lm, num_sg=1,
+            )
+            mid_rot = fused_moe_rht512_swiglu_rht512(
+                g_rot, u_rot, self.basis_i_left.signs, self.basis_i_right.signs, out_dtype=mx.float32
+            )
+            if self.moe_down_variant == "2d":
+                routed_rot = cquant_moe_indexed_down_2d_soa(
+                    mid_rot, exp_ids, exp_w,
+                    self.down_soa, use_d_luts, self.down_alpha, self.down_cid,
+                    lut_mode=lm, num_sg=2,
+                )
+            else:
+                routed_rot = cquant_moe_indexed_down_reduce_soa(
+                    mid_rot, exp_ids, exp_w,
+                    self.down_soa, use_d_luts, self.down_alpha, self.down_cid,
+                    lut_mode=lm, num_sg=2,
+                )
+            comb_rot = routed_rot[None, :] + sh_down_rot * s_gate
+            return self.basis_h_left.apply_last_inv(comb_rot, out_dtype=hidden_states.dtype).reshape(B, T, H)
+
+        # Shared expert (prefill / unindexed fallback)
+        shared_out = self._shared_expert_forward(x_flat, x_rot)
+
+        # General path (Rung 0/1 decode & active-expert-only prefill):
+        router_logits = mx.matmul(x_flat, self.router_weight.T)
+        router_probs = mx.softmax(router_logits.astype(mx.float32), axis=-1)
+        # Exact top-k
+        top_idx = mx.argpartition(-router_probs, kth=self.top_k - 1, axis=-1)[:, : self.top_k]
+        top_val = mx.take_along_axis(router_probs, top_idx, axis=-1)
+        if self.norm_topk_prob:
+            top_val = top_val / mx.sum(top_val, axis=-1, keepdims=True)
+
+        # Fast active-expert-only chunked gather_mm prefill (Rung 4: < 64 MB temp BF16 buffer!)
+        if N_tok >= 2 and self.gate_soa is not None:
+            mx.eval(top_idx, top_val)
+            idx_np = np.asarray(top_idx, dtype=np.int32)
+            val_np = np.asarray(top_val, dtype=np.float32)
+
+            flat_e = idx_np.reshape(-1)
+            flat_t = np.repeat(np.arange(N_tok, dtype=np.int32), self.top_k)
+            flat_w = val_np.reshape(-1)
+            order = np.argsort(flat_e, kind="stable")
+            s_e = flat_e[order]
+            s_t = flat_t[order]
+            s_w = flat_w[order]
+            uniq_e, starts, counts = np.unique(s_e, return_index=True, return_counts=True)
+            n_active = len(uniq_e)
+
+            x_rot_bf16 = x_rot.astype(mx.bfloat16)
+            final_rot = mx.zeros((N_tok, H), dtype=mx.float32)
+            chunk_c = 32
+            for c0 in range(0, n_active, chunk_c):
+                c1 = min(c0 + chunk_c, n_active)
+                e_chunk = uniq_e[c0:c1]
+                p0 = int(starts[c0])
+                p1 = int(starts[c1 - 1] + counts[c1 - 1])
+
+                t_idx_mx = mx.array(s_t[p0:p1], dtype=mx.uint32)
+                w_mx = mx.array(s_w[p0:p1], dtype=mx.float32)[:, None]
+                # Local expert index 0..(c1-c0-1) per sorted pair
+                local_e = np.repeat(np.arange(c1 - c0, dtype=np.uint32), counts[c0:c1])
+                local_e_mx = mx.array(local_e, dtype=mx.uint32)
+                e_ids_mx = mx.array(e_chunk.astype(np.uint16))
+
+                x_sub = x_rot_bf16[t_idx_mx][:, None, :]  # (P, 1, 2048)
+
+                wg = unpack_soa_experts_batch_to_dense_mlx(
+                    self.gate_soa, self.gate_luts, self.gate_alpha, self.gate_cid, e_ids_mx, self.inter_size, H, 2.0, mx.bfloat16
+                )
+                wu = unpack_soa_experts_batch_to_dense_mlx(
+                    self.up_soa, self.up_luts, self.up_alpha, self.up_cid, e_ids_mx, self.inter_size, H, 2.0, mx.bfloat16
+                )
+                g_rot = mx.gather_mm(x_sub, wg.swapaxes(-1, -2), rhs_indices=local_e_mx, sorted_indices=True)[:, 0, :].astype(mx.float32)
+                u_rot = mx.gather_mm(x_sub, wu.swapaxes(-1, -2), rhs_indices=local_e_mx, sorted_indices=True)[:, 0, :].astype(mx.float32)
+                del wg, wu
+
+                mid_rot = fused_moe_rht512_swiglu_rht512(
+                    g_rot, u_rot, self.basis_i_left.signs, self.basis_i_right.signs, out_dtype=mx.bfloat16
+                )[:, None, :]
+                wd = unpack_soa_experts_batch_to_dense_mlx(
+                    self.down_soa, self.down_luts, self.down_alpha, self.down_cid, e_ids_mx, H, self.inter_size, 3.0, mx.bfloat16
+                )
+                d_rot = mx.gather_mm(mid_rot, wd.swapaxes(-1, -2), rhs_indices=local_e_mx, sorted_indices=True)[:, 0, :].astype(mx.float32)
+                del wd
+
+                final_rot = final_rot.at[t_idx_mx].add(d_rot * w_mx)
+
+            routed_out = self.basis_h_left.apply_last_inv(final_rot, out_dtype=hidden_states.dtype)
+            return (routed_out + shared_out).reshape(B, T, H)
+
+        # Group strictly active experts on CPU index arrays (fallback for non-SoA Rung 0)
+        mx.eval(top_idx, top_val)
+        idx_np = np.asarray(top_idx, dtype=np.int32)      # (N_tok, 8)
+        val_np = np.asarray(top_val, dtype=np.float32)    # (N_tok, 8)
+
+        # Map each active expert -> list of (tok_idx, weight)
+        exp_toks: Dict[int, List[int]] = {}
+        exp_ws: Dict[int, List[float]] = {}
+        for t in range(N_tok):
+            for k in range(self.top_k):
+                e = int(idx_np[t, k])
+                if e not in exp_toks:
+                    exp_toks[e] = []
+                    exp_ws[e] = []
+                exp_toks[e].append(t)
+                exp_ws[e].append(float(val_np[t, k]))
+
+        final_rot = mx.zeros((N_tok, H), dtype=mx.float32)
+        for e, t_list in exp_toks.items():
+            t_arr = mx.array(t_list, dtype=mx.uint32)
+            w_arr = mx.array(exp_ws[e], dtype=mx.float32)[:, None]
+            x_e = x_rot[t_arr]  # (c, 2048)
+
+            g_rot = cquant_linear_rot(
+                x_e,
+                packed=self.gate_packed[e] if self.gate_packed is not None else None,
+                soa=self.gate_soa[e] if self.gate_soa is not None else None,
+                lut=self.gate_luts[self.gate_cid_list[e]],
+                row_alpha=self.gate_alpha[e],
+                m=self.inter_size, n=H, bpw=2.0,
+            )
+            u_rot = cquant_linear_rot(
+                x_e,
+                packed=self.up_packed[e] if self.up_packed is not None else None,
+                soa=self.up_soa[e] if self.up_soa is not None else None,
+                lut=self.up_luts[self.up_cid_list[e]],
+                row_alpha=self.up_alpha[e],
+                m=self.inter_size, n=H, bpw=2.0,
+            )
+            mid_rot = fused_moe_rht512_swiglu_rht512(
+                g_rot, u_rot, self.basis_i_left.signs, self.basis_i_right.signs,
+                out_dtype=mx.float32 if len(t_list) <= 8 else mx.bfloat16,
+            )
+            d_rot = cquant_linear_rot(
+                mid_rot,
+                packed=self.down_packed[e] if self.down_packed is not None else None,
+                soa=self.down_soa[e] if self.down_soa is not None else None,
+                lut=self.down_luts[self.down_cid_list[e]],
+                row_alpha=self.down_alpha[e],
+                m=H, n=self.inter_size, bpw=3.0,
+            )
+            final_rot = final_rot.at[t_arr].add(d_rot * w_arr)
+
+        routed_out = self.basis_h_left.apply_last_inv(final_rot, out_dtype=hidden_states.dtype)
+        return (routed_out + shared_out).reshape(B, T, H)
+
+
+# ==============================================================================
+# 7. Decoder Layer & Full 40-Layer CoastlineQwen4Model
+# ==============================================================================
+
+
+class Qwen4DecoderLayer(nn.Module):
+    def __init__(self, config: CoastlineQwen4Config, layer_idx: int, engram_table: Optional[Qwen4Q4_0EngramTable] = None) -> None:
+        super().__init__()
+        self.layer_idx = int(layer_idx)
+        self.is_linear = config.is_linear_layer(layer_idx)
+        self.linear_attn = Qwen4GatedDeltaNet(config) if self.is_linear else None
+        self.self_attn = Qwen4Attention(config) if not self.is_linear else None
+        self.mlp = Qwen4SparseMoeBlock(config)
+        self.ple = Qwen4PLELayer(config, engram_table=engram_table) if config.has_ple(layer_idx) else None
+        self.attn_hyper_connection = Qwen4GatedResidual(config, use_combine=True)
+        self.mlp_hyper_connection = Qwen4GatedResidual(config, use_combine=True)
+
+    def __call__(
+        self,
+        hidden_states: mx.array,
+        mask: Optional[Any] = None,
+        layer_cache: Optional[Any] = None,
+        idx_cache: Optional[Dict[str, Any]] = None,
+        ple_embeddings: Optional[mx.array] = None,
+        ple_cache: Optional[Dict[str, Any]] = None,
+        use_fused: bool = True,
+    ) -> mx.array:
+        B, T, _ = hidden_states.shape
+        if self.ple is not None:
+            assert ple_embeddings is not None
+            hidden_states = hidden_states + self.ple(hidden_states, ple_embeddings, ple_cache=ple_cache)
+
+        mixed, hyper_in, inj_w = self.attn_hyper_connection(hidden_states)
+        if self.attn_hyper_connection.use_fused_hc and B == 1 and T == 1 and use_fused:
+            if self.is_linear:
+                assert self.linear_attn is not None and self.linear_attn.out_proj is not None
+                sub_rot = self.linear_attn(mixed, cache=layer_cache, use_fused=use_fused, return_rot=True)
+                hidden_states = fused_inv_basis2048_hc_inject(sub_rot, self.linear_attn.out_proj.basis_left.signs, hyper_in, inj_w)
+            else:
+                assert self.self_attn is not None and self.self_attn.o_proj is not None
+                sub_rot = self.self_attn(mixed, mask=mask, cache=layer_cache, idx_cache=idx_cache, use_fused=use_fused, return_rot=True)
+                hidden_states = fused_inv_basis2048_hc_inject(sub_rot, self.self_attn.o_proj.basis_left.signs, hyper_in, inj_w)
+        else:
+            if self.is_linear:
+                assert self.linear_attn is not None
+                sub_out = self.linear_attn(mixed, cache=layer_cache, use_fused=use_fused)
+            else:
+                assert self.self_attn is not None
+                sub_out = self.self_attn(mixed, mask=mask, cache=layer_cache, idx_cache=idx_cache, use_fused=use_fused)
+            hidden_states = hyper_in + (sub_out[:, :, None, :] * inj_w[:, :, :, None]).reshape(B, T, -1)
+
+        mixed, hyper_in, inj_w = self.mlp_hyper_connection(hidden_states)
+        if (
+            B == 1
+            and T == 1
+            and getattr(self.mlp, "use_megakernel_moe", False)
+            and self.mlp.gate_soa is not None
+            and self.mlp.shared_gate is not None
+            and self.mlp.shared_gate.soa is not None
+        ):
+            hidden_states, _bar = megakernel_moe_9slot_80tg(
+                mixed, hyper_in, inj_w,
+                self.mlp.router_weight, self.mlp.shared_gate_weight,
+                self.mlp.basis_h_right.signs, self.mlp.basis_h_left.signs,
+                self.mlp.basis_i_left.signs, self.mlp.basis_i_right.signs,
+                self.mlp.shared_gate.soa, self.mlp.shared_gate.lut, self.mlp.shared_gate.row_alpha,
+                self.mlp.shared_up.soa,   self.mlp.shared_up.lut,   self.mlp.shared_up.row_alpha,
+                self.mlp.shared_down.soa, self.mlp.shared_down.lut, self.mlp.shared_down.row_alpha,
+                self.mlp.gate_soa, self.mlp.gate_luts, self.mlp.gate_alpha, self.mlp.gate_cid,
+                self.mlp.up_soa,   self.mlp.up_luts,   self.mlp.up_alpha,   self.mlp.up_cid,
+                self.mlp.down_soa, self.mlp.down_luts, self.mlp.down_alpha, self.mlp.down_cid,
+            )
+        else:
+            sub_out = self.mlp(mixed)
+            if self.mlp_hyper_connection.use_fused_hc and B == 1 and T == 1:
+                hidden_states = fused_hc_residual_inject_8192(hyper_in, sub_out, inj_w)
+            else:
+                hidden_states = hyper_in + (sub_out[:, :, None, :] * inj_w[:, :, :, None]).reshape(B, T, -1)
+        return hidden_states
+
+
+class CoastlineQwen4Cache:
+    """Hybrid cache for Qwen4-35B-A3B: 30 GDN ArraysCaches + 10 QSA KVCaches + 10 Indexer caches + Layer-2 PLE cache."""
+
+    def __init__(self, config: CoastlineQwen4Config) -> None:
+        self.config = config
+        self.layer_caches: List[Any] = [
+            ArraysCache(size=2) if config.is_linear_layer(i) else KVCache()
+            for i in range(config.num_hidden_layers)
+        ]
+        self.idx_caches: Dict[int, Dict[str, Any]] = {
+            i: {} for i in range(config.num_hidden_layers) if not config.is_linear_layer(i)
+        }
+        self.ple_cache: Dict[str, Any] = {}
+
+    def __iter__(self):
+        return iter(self.layer_caches)
+
+    def __len__(self) -> int:
+        return len(self.layer_caches)
+
+    def __getitem__(self, idx: int) -> Any:
+        return self.layer_caches[idx]
+
+    @property
+    def offset(self) -> int:
+        for c in self.layer_caches:
+            if isinstance(c, KVCache):
+                return int(c.offset)
+        return 0
+
+
+class CoastlineQwen4Model(nn.Module):
+    """Full 40-layer Coastline Qwen4-35B-A3B 2.41-bit MLX Model."""
+
+    def __init__(
+        self,
+        config: CoastlineQwen4Config,
+        engram_table: Optional[Qwen4Q4_0EngramTable] = None,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.engram_table = engram_table
+        self.embed_tokens: Optional[Qwen4QuantEmbedding] = None
+        self.layers = [Qwen4DecoderLayer(config, i, engram_table=engram_table) for i in range(config.num_hidden_layers)]
+        self.hyper_connection_mixer = Qwen4GatedResidual(config, use_combine=False)
+        self.lm_head: Optional[Qwen4QuantLMHead] = None
+        self.use_fused = True
+
+    def make_cache(self) -> CoastlineQwen4Cache:
+        return CoastlineQwen4Cache(self.config)
+
+    def _ple_layer(self) -> Optional[Qwen4PLELayer]:
+        for lyr in self.layers:
+            if lyr.ple is not None:
+                return lyr.ple
+        return None
+
+    def forward_hidden(
+        self,
+        input_ids: mx.array,
+        cache: Optional[CoastlineQwen4Cache] = None,
+        *,
+        variant: str = "auto",
+        input_ids_np: Optional[np.ndarray] = None,
+    ) -> mx.array:
+        del variant
+        assert self.embed_tokens is not None
+        B, T = input_ids.shape
+
+        # Pre-Layer-0 Engram gather (zero mid-network sync!)
+        ple_embeddings: Optional[mx.array] = None
+        ple_lyr = self._ple_layer()
+        if ple_lyr is not None and self.engram_table is not None:
+            if (
+                self.engram_table.mode == "metal_nocopy"
+                and B == 1
+                and T == 1
+                and input_ids_np is None
+                and self.engram_table.q_packed_mx is not None
+                and self.engram_table.scales_mx is not None
+            ):
+                ng_gpu = ple_lyr.compute_ngram_ids_gpu_t1(input_ids, cache.ple_cache if cache is not None else None)
+                ple_embeddings = q4_0_engram_gather_mlx(
+                    self.engram_table.q_packed_mx, self.engram_table.scales_mx, ng_gpu, out_dtype=mx.bfloat16
+                ).reshape(1, 1, 2048)
+            else:
+                ids_np = input_ids_np if input_ids_np is not None else np.asarray(input_ids, dtype=np.int64)
+                ngram_ids = ple_lyr.compute_ngram_ids(ids_np, cache.ple_cache if cache is not None else None)
+                ple_embeddings = self.engram_table.gather(ngram_ids)
+
+        h = self.embed_tokens(input_ids)  # (B, T, 2048) BF16
+        # Broadcast to 4 HyperConnection streams -> (B, T, 8192)
+        h = mx.tile(h, (1, 1, self.config.hc_count))
+
+        # Standard causal mask for QSA layers
+        attn_cache_ref = None
+        if cache is not None:
+            for c in cache.layer_caches:
+                if isinstance(c, KVCache):
+                    attn_cache_ref = c
+                    break
+        mask = create_attention_mask(h, attn_cache_ref)
+
+        for i, layer in enumerate(self.layers):
+            h = layer(
+                h,
+                mask=mask,
+                layer_cache=cache.layer_caches[i] if cache is not None else None,
+                idx_cache=cache.idx_caches.get(i) if cache is not None else None,
+                ple_embeddings=ple_embeddings if layer.ple is not None else None,
+                ple_cache=cache.ple_cache if (cache is not None and layer.ple is not None) else None,
+                use_fused=self.use_fused,
+            )
+
+        return self.hyper_connection_mixer(h)
+
+    def __call__(
+        self,
+        input_ids: mx.array,
+        cache: Optional[CoastlineQwen4Cache] = None,
+        last_only: bool = False,
+        variant: str = "auto",
+        input_ids_np: Optional[np.ndarray] = None,
+    ) -> mx.array:
+        assert self.lm_head is not None
+        h_out = self.forward_hidden(input_ids, cache=cache, variant=variant, input_ids_np=input_ids_np)
+        if last_only and h_out.shape[1] > 1:
+            h_out = h_out[:, -1:, :]
+        return self.lm_head(h_out)
+
+
+# ==============================================================================
+# 8. Loader & Auto Memory-Tier Selection
+# ==============================================================================
+
+
+def get_host_memory_gib() -> float:
+    """Return host physical unified memory in GiB."""
+    try:
+        pages = int(os.sysconf("SC_PHYS_PAGES"))
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        if pages > 0 and page_size > 0:
+            return (pages * page_size) / (1024.0 ** 3)
+    except (ValueError, OSError, AttributeError):
+        pass
+    return 48.0
+
+
+def resolve_engram_mode(engram_mode: str = "auto") -> str:
+    """Resolve `auto` -> `metal_nocopy` (>= 36 GiB RAM) or `cpu_mmap` (<= 32 GiB RAM)."""
+    mode = str(engram_mode).lower().strip()
+    if mode in ("metal_nocopy", "cpu_mmap"):
+        return mode
+    if mode != "auto":
+        raise ValueError(f"Unsupported engram_mode={engram_mode!r}; expected 'auto', 'metal_nocopy', or 'cpu_mmap'")
+    return "metal_nocopy" if get_host_memory_gib() >= 36.0 else "cpu_mmap"
+
+
+def resolve_qwen4_weight_paths(
+    model_dir: Path,
+    safetensors_path: Optional[str | Path] = None,
+) -> Tuple[Path, Optional[Path]]:
+    """Auto-detect Qwen4 decoder and Layer-2 Engram safetensors files."""
+    if safetensors_path is not None:
+        dec_path = Path(safetensors_path).expanduser().resolve()
+    else:
+        dec_candidates = [
+            model_dir / "coastline_qwen4_35b_a3b_2p41bpw.safetensors",
+            model_dir / "model.safetensors",
+        ]
+        dec_path = next((p for p in dec_candidates if p.is_file()), None)
+        if dec_path is None:
+            found = sorted(
+                p for p in model_dir.glob("*.safetensors")
+                if "engram" not in p.name.lower()
+            )
+            if not found:
+                raise FileNotFoundError(f"No Qwen4 decoder .safetensors found in {model_dir}")
+            dec_path = found[0]
+
+    eng_candidates = [
+        model_dir / "coastline_qwen4_35b_a3b_engram_4bit.safetensors",
+        model_dir / "qwen4_engram_q4_0.safetensors",
+    ]
+    eng_path = next((p for p in eng_candidates if p.is_file()), None)
+    if eng_path is None:
+        found_eng = sorted(p for p in model_dir.glob("*engram*.safetensors"))
+        eng_path = found_eng[0] if found_eng else None
+    return dec_path, eng_path
+
+
+def load_coastline_qwen4(
+    model_dir: str | Path,
+    *,
+    safetensors_path: Optional[str | Path] = None,
+    engram_mode: str = "auto",
+    use_soa: bool = True,
+    use_indexed_moe: bool = True,
+    use_fused_hc: bool = True,
+    tune_shapes: bool = False,
+    lut_mode: str = "paired",
+    moe_lut_mode: Optional[str] = "l1_8k",
+    moe_down_variant: str = "2d",
+    load_engram: bool = True,
+    max_layers: Optional[int] = None,
+    use_megakernel: bool = True,
+    verbose: bool = True,
+) -> Tuple[CoastlineQwen4Model, Dict[str, Any]]:
+    """Load Coastline Qwen4-35B-A3B 2.41-bit directly into MLX."""
+    t0 = time.perf_counter()
+    mdir = Path(model_dir)
+    cfg = CoastlineQwen4Config.from_json(mdir / "config.json")
+    if max_layers is not None:
+        cfg.num_hidden_layers = int(max_layers)
+
+    eff_engram_mode = resolve_engram_mode(engram_mode)
+    dec_path, eng_path = resolve_qwen4_weight_paths(mdir, safetensors_path=safetensors_path)
+
+    engram_tbl = Qwen4Q4_0EngramTable(eng_path, mode=eff_engram_mode) if (load_engram and eng_path is not None and eng_path.exists()) else None
+    model = CoastlineQwen4Model(cfg, engram_table=engram_tbl)
+
+    weights, metadata = mx.load(str(dec_path), return_metadata=True)
+    manifest = json.loads(metadata["manifest_json"])
+    mk_moe = None
+    mk_hc = False
+    mk_gdn = False
+    mk_qsa = False
+
+    # Helper to build Qwen4QuantLinear from `dense.{key}.*`
+    def make_dense(key: str, split_k: int = 1, num_sg: int = 2, lm_override: Optional[str] = None, mt_per_sg: int = 1) -> Qwen4QuantLinear:
+        dm = manifest["dense"][key]
+        m, n = int(dm["shape"][0]), int(dm["shape"][1])
+        bpw = float(dm["bpw"])
+        pk = weights.pop(f"dense.{key}.packed")
+        ra = weights.pop(f"dense.{key}.row_alpha")
+        lu = weights.pop(f"dense.{key}.lut")
+        bi = weights.pop(f"dense.{key}.bias", None)
+        eff_lm = lm_override if lm_override is not None else lut_mode
+        return Qwen4QuantLinear(
+            m=m, n=n, bpw=bpw, packed=pk, row_alpha=ra, lut=lu,
+            basis_left=get_qwen4_basis(m, BACKBONE_LEFT_SEED),
+            basis_right=get_qwen4_basis(n, BACKBONE_RIGHT_SEED),
+            bias=bi, use_soa=use_soa, lut_mode=eff_lm, split_k=split_k, num_sg=num_sg, mt_per_sg=mt_per_sg,
+        )
+
+    # 1. Embed & LM head
+    em = manifest["embed_tokens"]
+    model.embed_tokens = Qwen4QuantEmbedding(
+        packed=weights.pop("embed.packed"),
+        row_alpha=weights.pop("embed.row_alpha"),
+        lut=weights.pop("embed.lut"),
+        hidden_size=int(em["shape"][1]),
+        seed=int(em["seed"]),
+    )
+    eff_mk_moe = bool(use_megakernel) if mk_moe is None else bool(mk_moe)
+    eff_mk_hc = False if mk_hc is None else bool(mk_hc)
+    eff_mk_gdn = False if mk_gdn is None else bool(mk_gdn)
+    eff_mk_qsa = False if mk_qsa is None else bool(mk_qsa)
+
+    hm = manifest["lm_head"]
+    model.lm_head = Qwen4QuantLMHead(
+        packed=weights.pop("head.packed"),
+        row_alpha=weights.pop("head.row_alpha"),
+        lut=weights.pop("head.lut"),
+        vocab_size=int(hm["shape"][0]),
+        hidden_size=int(hm["shape"][1]),
+        seed=int(hm["seed"]),
+        use_soa=use_soa,
+        lut_mode="tg8k" if use_megakernel else ("tg_32k_4bank" if tune_shapes else lut_mode),
+        num_sg=4 if use_megakernel else (8 if tune_shapes else 4),
+        mt_per_sg=1 if use_megakernel else (4 if tune_shapes else 1),
+    )
+
+    # 2. Top-level HyperConnection mixer (paired_2way with split_k=4, num_sg=1 -> 64 TGs across 40 cores -> 1.36 ms!)
+    hc_dn_lm = "paired" if use_megakernel else ("tg_32k_4bank" if tune_shapes else lut_mode)
+    hc_dn_sk = 4 if use_megakernel else (1 if tune_shapes else 4)
+    hc_dn_sg = 1 if use_megakernel else (4 if tune_shapes else 1)
+    hc_up_lm = "paired" if use_megakernel else ("l1_8k" if tune_shapes else lut_mode)
+    hc_up_sg = 2 if use_megakernel else (4 if tune_shapes else 2)
+
+    model.hyper_connection_mixer.use_fused_hc = bool(use_fused_hc)
+    model.hyper_connection_mixer.use_megakernel_hc = eff_mk_hc
+    model.hyper_connection_mixer.hc_norm.load_raw_weight(weights.pop("raw.model.hyper_connection_mixer.hc_norm.weight"))
+    model.hyper_connection_mixer.input_mix_weight_down = make_dense("top:hyper_connection_mixer.input_mix_weight_down", split_k=hc_dn_sk, num_sg=hc_dn_sg, lm_override=hc_dn_lm)
+    model.hyper_connection_mixer.input_mix_weight_up = make_dense("top:hyper_connection_mixer.input_mix_weight_up", split_k=1, num_sg=hc_up_sg, lm_override=hc_up_lm)
+
+    # 3. 40 Decoder Layers
+    for i in range(cfg.num_hidden_layers):
+        lyr = model.layers[i]
+        pfx = f"raw.model.layers.{i}"
+
+        # HyperConnections
+        lyr.attn_hyper_connection.use_fused_hc = bool(use_fused_hc)
+        lyr.attn_hyper_connection.use_megakernel_hc = eff_mk_hc
+        lyr.attn_hyper_connection.hc_norm.load_raw_weight(weights.pop(f"{pfx}.attn_hyper_connection.hc_norm.weight"))
+        lyr.attn_hyper_connection.block_inject_weight = weights.pop(f"{pfx}.attn_hyper_connection.block_inject_weight.weight").astype(mx.bfloat16)
+        lyr.attn_hyper_connection.input_mix_weight_down = make_dense(f"{i}:attn_hyper_connection.input_mix_weight_down", split_k=hc_dn_sk, num_sg=hc_dn_sg, lm_override=hc_dn_lm)
+        lyr.attn_hyper_connection.input_mix_weight_up = make_dense(f"{i}:attn_hyper_connection.input_mix_weight_up", split_k=1, num_sg=hc_up_sg, lm_override=hc_up_lm)
+
+        lyr.mlp_hyper_connection.use_fused_hc = bool(use_fused_hc)
+        lyr.mlp_hyper_connection.use_megakernel_hc = eff_mk_hc
+        lyr.mlp_hyper_connection.hc_norm.load_raw_weight(weights.pop(f"{pfx}.mlp_hyper_connection.hc_norm.weight"))
+        lyr.mlp_hyper_connection.block_inject_weight = weights.pop(f"{pfx}.mlp_hyper_connection.block_inject_weight.weight").astype(mx.bfloat16)
+        lyr.mlp_hyper_connection.input_mix_weight_down = make_dense(f"{i}:mlp_hyper_connection.input_mix_weight_down", split_k=hc_dn_sk, num_sg=hc_dn_sg, lm_override=hc_dn_lm)
+        lyr.mlp_hyper_connection.input_mix_weight_up = make_dense(f"{i}:mlp_hyper_connection.input_mix_weight_up", split_k=1, num_sg=hc_up_sg, lm_override=hc_up_lm)
+
+        # PLE (Layer 1)
+        if lyr.ple is not None:
+            lyr.ple.use_fused_ple = bool(use_megakernel)
+            lyr.ple.key_proj = make_dense(f"{i}:ple.key_proj")
+            lyr.ple.value_proj = make_dense(f"{i}:ple.value_proj")
+            lyr.ple.norm_key.load_raw_weight(weights.pop(f"{pfx}.ple.norm_key.weight"))
+            lyr.ple.norm_query.load_raw_weight(weights.pop(f"{pfx}.ple.norm_query.weight"))
+            lyr.ple.norm_conv.load_raw_weight(weights.pop(f"{pfx}.ple.norm_conv.weight"))
+            cw = weights.pop(f"{pfx}.ple.conv1d.weight")  # (8192, 1, 4)
+            lyr.ple.conv_weight_2d = mx.contiguous(cw[:, 0, :].astype(mx.bfloat16))
+            lyr.ple.layer_multipliers_np = np.asarray(weights.pop(f"buf.model.layers.{i}.ple.ple_embedding.layer_multipliers"), dtype=np.int64)
+            lyr.ple.vocab_sizes_np = np.asarray(weights.pop(f"buf.model.layers.{i}.ple.ple_embedding.ngram_heads_vocab_sizes"), dtype=np.int64)
+            lyr.ple.offsets_np = np.asarray(weights.pop(f"buf.model.layers.{i}.ple.ple_embedding.ngram_heads_offsets"), dtype=np.int64)
+            lyr.ple.layer_multipliers_mx = mx.array(lyr.ple.layer_multipliers_np, dtype=mx.int64)
+            lyr.ple.vocab_sizes_mx = mx.array(lyr.ple.vocab_sizes_np, dtype=mx.int64)
+            lyr.ple.offsets_mx = mx.array(lyr.ple.offsets_np, dtype=mx.int64)
+
+        # GDN or QSA (tg8k sg=4 wins 2.07x on cold-DRAM 3.00 bpw dense projections!)
+        d_lm = "tg8k" if use_megakernel else None
+        d_sk = 1 if use_megakernel else (2 if tune_shapes else 1)
+        d_sg = 4 if (tune_shapes or use_megakernel) else 2
+        if lyr.is_linear:
+            gdn = lyr.linear_attn
+            assert gdn is not None
+            gdn.use_megakernel_gdn = eff_mk_gdn
+            gdn.in_proj_qkv = make_dense(f"{i}:linear_attn.in_proj_qkv", split_k=d_sk, num_sg=d_sg, lm_override=d_lm)
+            gdn.in_proj_z = make_dense(f"{i}:linear_attn.in_proj_z", split_k=d_sk, num_sg=d_sg, lm_override=d_lm)
+            gdn.out_proj = make_dense(f"{i}:linear_attn.out_proj", split_k=d_sk, num_sg=d_sg, lm_override=d_lm)
+            gdn.in_proj_a_weight = weights.pop(f"{pfx}.linear_attn.in_proj_a.weight").astype(mx.bfloat16)
+            gdn.in_proj_b_weight = weights.pop(f"{pfx}.linear_attn.in_proj_b.weight").astype(mx.bfloat16)
+            gdn.in_proj_ab_weight = mx.contiguous(mx.concatenate([gdn.in_proj_a_weight, gdn.in_proj_b_weight], axis=0))
+            gdn.set_conv_weight(weights.pop(f"{pfx}.linear_attn.conv1d.weight"))
+            gdn.A_log = weights.pop(f"{pfx}.linear_attn.A_log").astype(mx.float32)
+            gdn.dt_bias = weights.pop(f"{pfx}.linear_attn.dt_bias").astype(mx.float32)
+            gdn.norm.load_raw_weight(weights.pop(f"{pfx}.linear_attn.norm.weight"))
+        else:
+            attn = lyr.self_attn
+            assert attn is not None
+            attn.use_megakernel_qsa = eff_mk_qsa
+            attn.q_proj = make_dense(f"{i}:self_attn.q_proj", split_k=d_sk, num_sg=d_sg, lm_override=d_lm)
+            attn.k_proj = make_dense(f"{i}:self_attn.k_proj", split_k=1, num_sg=4 if use_megakernel else 2, lm_override=d_lm)
+            attn.v_proj = make_dense(f"{i}:self_attn.v_proj", split_k=1, num_sg=4 if use_megakernel else 2, lm_override=d_lm)
+            attn.o_proj = make_dense(f"{i}:self_attn.o_proj", split_k=d_sk, num_sg=d_sg, lm_override=d_lm)
+            attn.q_norm.load_raw_weight(weights.pop(f"{pfx}.self_attn.q_norm.weight"))
+            attn.k_norm.load_raw_weight(weights.pop(f"{pfx}.self_attn.k_norm.weight"))
+            attn.index_qk_weight = weights.pop(f"{pfx}.self_attn.indexer.index_qk_proj.weight").astype(mx.bfloat16)
+            attn.idx_q_norm.load_raw_weight(weights.pop(f"{pfx}.self_attn.indexer.q_layernorm.weight"))
+            attn.idx_k_norm.load_raw_weight(weights.pop(f"{pfx}.self_attn.indexer.k_layernorm.weight"))
+
+        # MoE
+        moe = lyr.mlp
+        moe.use_megakernel_moe = eff_mk_moe
+        moe.router_weight = weights.pop(f"{pfx}.mlp.gate.weight").astype(mx.bfloat16)
+        moe.shared_gate_weight = weights.pop(f"{pfx}.mlp.shared_expert_gate.weight").astype(mx.bfloat16)
+        moe.shared_gate = make_dense(f"{i}:mlp.shared_expert.gate_proj", num_sg=1)
+        moe.shared_up = make_dense(f"{i}:mlp.shared_expert.up_proj", num_sg=1)
+        moe.shared_down = make_dense(f"{i}:mlp.shared_expert.down_proj", num_sg=2)
+
+        g_pk = weights.pop(f"moe.{i}.gate.packed")
+        u_pk = weights.pop(f"moe.{i}.up.packed")
+        d_pk = weights.pop(f"moe.{i}.down.packed")
+        moe.gate_alpha = weights.pop(f"moe.{i}.gate.row_alpha").astype(mx.float16)
+        moe.up_alpha = weights.pop(f"moe.{i}.up.row_alpha").astype(mx.float16)
+        moe.down_alpha = weights.pop(f"moe.{i}.down.row_alpha").astype(mx.float16)
+        moe.gate_luts = weights.pop(f"moe.{i}.gate.lut").astype(mx.float16)
+        moe.up_luts = weights.pop(f"moe.{i}.up.lut").astype(mx.float16)
+        moe.down_luts = weights.pop(f"moe.{i}.down.lut").astype(mx.float16)
+        moe.gate_cid = weights.pop(f"moe.{i}.gate.cluster_id").astype(mx.uint8)
+        moe.up_cid = weights.pop(f"moe.{i}.up.cluster_id").astype(mx.uint8)
+        moe.down_cid = weights.pop(f"moe.{i}.down.cluster_id").astype(mx.uint8)
+        moe.gate_cid_list = np.asarray(moe.gate_cid).tolist()
+        moe.up_cid_list = np.asarray(moe.up_cid).tolist()
+        moe.down_cid_list = np.asarray(moe.down_cid).tolist()
+
+        eff_moe_lm = moe_lut_mode if moe_lut_mode is not None else lut_mode
+        if use_soa:
+            moe.gate_soa = repack_lane_soa_mlx(g_pk, cfg.moe_intermediate_size, cfg.hidden_size, 2.0)
+            moe.up_soa = repack_lane_soa_mlx(u_pk, cfg.moe_intermediate_size, cfg.hidden_size, 2.0)
+            moe.down_soa = repack_lane_soa_mlx(d_pk, cfg.hidden_size, cfg.moe_intermediate_size, 3.0)
+            mx.eval(moe.gate_soa, moe.up_soa, moe.down_soa)
+            del g_pk, u_pk, d_pk
+            if eff_moe_lm == "paired":
+                moe.gate_paired_luts = build_paired_lut_200(moe.gate_luts)
+                moe.up_paired_luts = build_paired_lut_200(moe.up_luts)
+                moe.down_paired_luts = build_paired_lut_300(moe.down_luts)
+                mx.eval(moe.gate_paired_luts, moe.up_paired_luts, moe.down_paired_luts)
+        else:
+            moe.gate_packed = g_pk
+            moe.up_packed = u_pk
+            moe.down_packed = d_pk
+
+        moe.use_indexed_moe = bool(use_indexed_moe)
+        moe.moe_lut_mode = str(eff_moe_lm)
+        moe.moe_down_variant = str(moe_down_variant)
+
+    # Clear unused weights if max_layers < 40
+    weights.clear()
+    gc.collect()
+    mx.eval(model.parameters())
+
+    load_sec = time.perf_counter() - t0
+    active_gb = round(mx.get_active_memory() / 1e9, 3)
+    peak_gb = round(mx.get_peak_memory() / 1e9, 3)
+    total_bytes = dec_path.stat().st_size + (eng_path.stat().st_size if (eng_path is not None and eng_path.is_file()) else 0)
+    if verbose:
+        print(
+            f"[Coastline Qwen4] Loaded {cfg.num_hidden_layers}L in {load_sec:.2f}s | "
+            f"engram={eff_engram_mode} | megakernel={use_megakernel} | "
+            f"active={active_gb:.2f} GB | peak={peak_gb:.2f} GB"
+        )
+    info = {
+        "arch": "qwen4_moe",
+        "load_sec": round(load_sec, 2),
+        "active_ram_gb": active_gb,
+        "peak_ram_gb": peak_gb,
+        "engram_mode": eff_engram_mode,
+        "use_soa": use_soa,
+        "use_indexed_moe": use_indexed_moe,
+        "use_megakernel": use_megakernel,
+        "lut_mode": lut_mode,
+        "audit": {"total_bytes": total_bytes},
+    }
+    return model, info

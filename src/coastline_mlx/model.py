@@ -13,10 +13,10 @@ and `mlx_lm/models/qwen3_5.py`):
     FP32 `A_log` / `dt_bias` decay gates, `mlx_lm.models.gated_delta.gated_delta_update` for
     decode & parity + `mx.fast.gated_delta_update` for long prefill (`L >= 16`).
   - Fused Metal prologue/epilogue/MLP transitions for 27B widths (`d=5120`, `inter=17408`):
-      * `fused_rmsnorm_rht_forward_5120` computed ONCE per attention / DeltaNet / MLP block
-      * `qtip_dual_gemv_175` for fused `(gate_proj, up_proj)` on single-token decode
-      * `fused_mlp_rht_swiglu_rht_17408` for fused `H_L^T -> SwiGLU -> H_R`
-      * `fused_rht_inv_residual_add_5120` for fused `H_L^T + residual`
+      * `fused_rmsnorm_basis_forward_5120` computed ONCE per attention / DeltaNet / MLP block
+      * `cquant_dual_gemv_175` for fused `(gate_proj, up_proj)` on single-token decode
+      * `fused_mlp_basis_swiglu_basis_17408` for fused `H_L^T -> SwiGLU -> H_R`
+      * `fused_basis_inv_residual_add_5120` for fused `H_L^T + residual`
     with exact unfused fallbacks for smaller synthetic test dimensions.
   - 100% cache-compatible with `mlx_lm` (`ArraysCache(size=2)` for DeltaNet, `KVCache()` for Full Attn).
 """
@@ -46,38 +46,38 @@ from mlx_lm.models.gated_delta import (
 )
 
 from coastline_mlx.kernels.fused import (
-    fused_attn_gate_rht_6144,
+    fused_attn_gate_basis_6144,
     fused_gated_delta_with_snapshots,
     fused_gdn_pre_delta_decode,
     fused_gdn_pre_delta_multi,
     fused_qknorm_rope_decode,
     fused_qknorm_rope_multi,
-    fused_rmsnorm_gated_rht_6144,
+    fused_rmsnorm_gated_basis_6144,
 )
 from coastline_mlx.kernels.gemv import (
-    qtip_dual_gemv_175,
-    qtip_dual_gemv_v5_hyb_175,
+    cquant_dual_gemv_175,
+    cquant_dual_gemv_v5_hyb_175,
 )
 try:
-    from coastline_mlx.kernels.gemv import qtip_dual_gemm_small_b_175
+    from coastline_mlx.kernels.gemv import cquant_dual_gemm_small_b_175
 except ImportError:  # pragma: no cover - fallback when gemv_kernels lacks small-B dual
-    qtip_dual_gemm_small_b_175 = None  # type: ignore[assignment]
+    cquant_dual_gemm_small_b_175 = None  # type: ignore[assignment]
 from coastline_mlx.kernels.transforms import (
     BACKBONE_LEFT_SEED,
     BACKBONE_RIGHT_SEED,
     BACKBONE_SEED,
     EMBED_SEED,
     LM_HEAD_SEED,
-    KroneckerRHT1DMLX,
-    fused_mlp_rht_swiglu_rht_17408,
-    fused_rht_inv_residual_add_5120,
-    fused_rmsnorm_rht_forward_5120,
-    get_rht,
+    OrthogonalBasis1DMLX,
+    fused_mlp_basis_swiglu_basis_17408,
+    fused_basis_inv_residual_add_5120,
+    fused_rmsnorm_basis_forward_5120,
+    get_ortho_basis,
 )
 from coastline_mlx.layers import (
-    CoastlineQTIPEmbedding,
-    CoastlineQTIPLinear,
-    CoastlineQTIPLMHead,
+    CoastlineQuantEmbedding,
+    CoastlineQuantLinear,
+    CoastlineQuantLMHead,
 )
 
 
@@ -119,7 +119,7 @@ class CoastlineQwen38Config:
     attention_bias: bool = False
     tie_word_embeddings: bool = False
 
-    # Coastline QTIP deterministic RHT seeds
+    # Coastline Coastline deterministic Basis seeds
     backbone_seed: int = BACKBONE_SEED
     embed_seed: int = EMBED_SEED
     lm_head_seed: int = LM_HEAD_SEED
@@ -182,7 +182,7 @@ class CoastlineZeroCenteredRMSNorm(nn.Module):
         y = (rms_norm(x.float(), eps) * (1.0 + weight.float())).astype(x.dtype)
 
     Stores `weight_plus_1 = 1.0 + raw_weight.astype(mx.float32)` in FP32 so both
-    standalone calls and `fused_rmsnorm_rht_forward_5120` preserve full FP32 ULP accuracy.
+    standalone calls and `fused_rmsnorm_basis_forward_5120` preserve full FP32 ULP accuracy.
     """
 
     def __init__(self, dims: int, eps: float = 1e-6) -> None:
@@ -336,8 +336,8 @@ def rollback_hybrid_cache(
 
 
 def _can_use_dual_v5_175(
-    proj_a: Optional[CoastlineQTIPLinear],
-    proj_b: Optional[CoastlineQTIPLinear],
+    proj_a: Optional[CoastlineQuantLinear],
+    proj_b: Optional[CoastlineQuantLinear],
     n_tok: int,
     variant: str,
 ) -> bool:
@@ -368,13 +368,13 @@ def _can_use_dual_v5_175(
 
 
 def _can_use_dual_small_b_175(
-    proj_a: Optional[CoastlineQTIPLinear],
-    proj_b: Optional[CoastlineQTIPLinear],
+    proj_a: Optional[CoastlineQuantLinear],
+    proj_b: Optional[CoastlineQuantLinear],
     n_tok: int,
     variant: str,
 ) -> bool:
     """Return True when two same-shape 1.75 bpw 4D SoA projections can fuse into small-B dual GEMM."""
-    if qtip_dual_gemm_small_b_175 is None:
+    if cquant_dual_gemm_small_b_175 is None:
         return False
     if not (2 <= n_tok <= 9) or variant not in ("auto", "v5", "dual"):
         return False
@@ -420,10 +420,10 @@ class CoastlineFullAttention(nn.Module):
         self.scale = float(self.head_dim ** -0.5)
         self.use_dual_gemv = bool(use_dual_gemv)
 
-        self.q_proj: Optional[CoastlineQTIPLinear] = None
-        self.k_proj: Optional[CoastlineQTIPLinear] = None
-        self.v_proj: Optional[CoastlineQTIPLinear] = None
-        self.o_proj: Optional[CoastlineQTIPLinear] = None
+        self.q_proj: Optional[CoastlineQuantLinear] = None
+        self.k_proj: Optional[CoastlineQuantLinear] = None
+        self.v_proj: Optional[CoastlineQuantLinear] = None
+        self.o_proj: Optional[CoastlineQuantLinear] = None
 
         self.q_norm = CoastlineZeroCenteredRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = CoastlineZeroCenteredRMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -440,7 +440,7 @@ class CoastlineFullAttention(nn.Module):
         q_out = self.q_proj(x_rot, apply_right=False, apply_left=True, variant=variant)
 
         if self.use_dual_gemv and _can_use_dual_v5_175(self.k_proj, self.v_proj, B * L, variant):
-            k_rot, v_rot = qtip_dual_gemv_v5_hyb_175(
+            k_rot, v_rot = cquant_dual_gemv_v5_hyb_175(
                 x_rot,
                 self.k_proj.w_packed,
                 self.k_proj.lut_p1,
@@ -455,8 +455,8 @@ class CoastlineFullAttention(nn.Module):
                 num_sg=4,
                 mode="mt_per_sg",
             )
-            k_flat = self.k_proj.rht_left.apply_last_inv(k_rot, out_dtype=x_rot.dtype)
-            v_flat = self.v_proj.rht_left.apply_last_inv(v_rot, out_dtype=x_rot.dtype)
+            k_flat = self.k_proj.basis_left.apply_last_inv(k_rot, out_dtype=x_rot.dtype)
+            v_flat = self.v_proj.basis_left.apply_last_inv(v_rot, out_dtype=x_rot.dtype)
         else:
             # For 2 <= B*L <= 9, unfused 2x Single Quarter-Tile / Eighth-Tile beats Dual on M4 Max
             k_flat = self.k_proj(x_rot, apply_right=False, apply_left=True, variant=variant)
@@ -547,14 +547,14 @@ class CoastlineFullAttention(nn.Module):
         if (
             self.num_attention_heads * self.head_dim == 6144
             and self.o_proj is not None
-            and self.o_proj.rht_right is not None
-            and self.o_proj.rht_right.U_p is not None
+            and self.o_proj.basis_right is not None
+            and self.o_proj.basis_right.U_p is not None
         ):
-            attn_rot = fused_attn_gate_rht_6144(
+            attn_rot = fused_attn_gate_basis_6144(
                 attn,
                 gate,
-                self.o_proj.rht_right.signs,
-                self.o_proj.rht_right.U_p,
+                self.o_proj.basis_right.signs,
+                self.o_proj.basis_right.U_p,
                 out_dtype=x_rot.dtype,
             )
             return self.o_proj(attn_rot, apply_right=False, apply_left=False, variant=variant)
@@ -650,11 +650,11 @@ class CoastlineGatedDeltaNet(nn.Module):
         self.value_dim = self.num_v_heads * self.head_v_dim
         self.conv_dim = self.key_dim * 2 + self.value_dim
 
-        self.in_proj_qkv: Optional[CoastlineQTIPLinear] = None
-        self.in_proj_z: Optional[CoastlineQTIPLinear] = None
-        self.in_proj_b: Optional[CoastlineQTIPLinear] = None
-        self.in_proj_a: Optional[CoastlineQTIPLinear] = None
-        self.out_proj: Optional[CoastlineQTIPLinear] = None
+        self.in_proj_qkv: Optional[CoastlineQuantLinear] = None
+        self.in_proj_z: Optional[CoastlineQuantLinear] = None
+        self.in_proj_b: Optional[CoastlineQuantLinear] = None
+        self.in_proj_a: Optional[CoastlineQuantLinear] = None
+        self.out_proj: Optional[CoastlineQuantLinear] = None
 
         # Depthwise causal conv1d weight in MLX NLC layout `[conv_dim, K, 1]`
         self.conv_weight = mx.zeros((self.conv_dim, self.conv_kernel_size, 1), dtype=mx.bfloat16)
@@ -696,7 +696,7 @@ class CoastlineGatedDeltaNet(nn.Module):
         )
         if self.use_dual_gemv and self.in_proj_a is not None and self.in_proj_b is not None and B * L == 1 and variant in ("auto", "v5", "dual") and self.in_proj_a.is_repacked and (not self.in_proj_a.is_u2_or_u4) and self.in_proj_a.group_size == 32 and (self.in_proj_a.n % 512 == 0):
             # Empirically fastest on M4 Max for tiny [48 x 5120]x2: 8 KB TG Dual V2 (avoids 32 KB TG load overhead)
-            a_rot, b_rot = qtip_dual_gemv_175(
+            a_rot, b_rot = cquant_dual_gemv_175(
                 x_rot,
                 self.in_proj_a.w_packed,
                 self.in_proj_a.lut,
@@ -712,10 +712,10 @@ class CoastlineGatedDeltaNet(nn.Module):
                 is_u2=False,
                 mode="grid_y",
             )
-            a = self.in_proj_a.rht_left.apply_last_inv(a_rot, out_dtype=x_rot.dtype)
-            b = self.in_proj_b.rht_left.apply_last_inv(b_rot, out_dtype=x_rot.dtype)
+            a = self.in_proj_a.basis_left.apply_last_inv(a_rot, out_dtype=x_rot.dtype)
+            b = self.in_proj_b.basis_left.apply_last_inv(b_rot, out_dtype=x_rot.dtype)
         elif self.use_dual_gemv and _can_use_dual_small_b_175(self.in_proj_a, self.in_proj_b, B * L, variant):
-            a_rot, b_rot = qtip_dual_gemm_small_b_175(
+            a_rot, b_rot = cquant_dual_gemm_small_b_175(
                 x_rot,
                 self.in_proj_a.w_packed,
                 self.in_proj_a.lut_p1,
@@ -728,8 +728,8 @@ class CoastlineGatedDeltaNet(nn.Module):
                 self.in_proj_a.m,
                 self.in_proj_a.n,
             )
-            a = self.in_proj_a.rht_left.apply_last_inv(a_rot, out_dtype=x_rot.dtype)
-            b = self.in_proj_b.rht_left.apply_last_inv(b_rot, out_dtype=x_rot.dtype)
+            a = self.in_proj_a.basis_left.apply_last_inv(a_rot, out_dtype=x_rot.dtype)
+            b = self.in_proj_b.basis_left.apply_last_inv(b_rot, out_dtype=x_rot.dtype)
         else:
             b = self.in_proj_b(x_rot, apply_right=False, apply_left=True, variant=variant)
             a = self.in_proj_a(x_rot, apply_right=False, apply_left=True, variant=variant)
@@ -1020,16 +1020,16 @@ class CoastlineGatedDeltaNet(nn.Module):
             and self.num_v_heads == 48
             and self.head_v_dim == 128
             and self.out_proj is not None
-            and self.out_proj.rht_right is not None
-            and self.out_proj.rht_right.U_p is not None
+            and self.out_proj.basis_right is not None
+            and self.out_proj.basis_right.U_p is not None
         ):
-            out_rot_in = fused_rmsnorm_gated_rht_6144(
+            out_rot_in = fused_rmsnorm_gated_basis_6144(
                 out,
                 z,
                 self.norm.weight,
                 self.norm.eps,
-                self.out_proj.rht_right.signs,
-                self.out_proj.rht_right.U_p,
+                self.out_proj.basis_right.signs,
+                self.out_proj.basis_right.U_p,
                 out_dtype=x_rot.dtype,
             )
             return self.out_proj(out_rot_in, apply_right=False, apply_left=False, variant=variant)
@@ -1045,13 +1045,13 @@ class CoastlineGatedDeltaNet(nn.Module):
 
 
 class CoastlineSwiGLUMLP(nn.Module):
-    """Fused-RHT SwiGLU MLP block (`gate_proj`, `up_proj`, `down_proj`).
+    """Fused-Basis SwiGLU MLP block (`gate_proj`, `up_proj`, `down_proj`).
 
     Uses:
-      - `qtip_dual_gemv_175` for single-token decode (`B * L == 1`) when enabled & compatible,
+      - `cquant_dual_gemv_175` for single-token decode (`B * L == 1`) when enabled & compatible,
         halving input reads of `x_rot` across `gate_proj` and `up_proj`.
-      - `fused_mlp_rht_swiglu_rht_17408` when `intermediate_size == 17408` (all 64 layers of 27B),
-        with exact unfused RHT fallback for smaller synthetic test models.
+      - `fused_mlp_basis_swiglu_basis_17408` when `intermediate_size == 17408` (all 64 layers of 27B),
+        with exact unfused Basis fallback for smaller synthetic test models.
     Returns `d_rot` in `H_L`-rotated space for the fused `H_L^T + residual` epilogue.
     """
 
@@ -1061,9 +1061,9 @@ class CoastlineSwiGLUMLP(nn.Module):
         self.intermediate_size = int(config.intermediate_size)
         self.use_dual_gemv = bool(use_dual_gemv)
 
-        self.gate_proj: Optional[CoastlineQTIPLinear] = None
-        self.up_proj: Optional[CoastlineQTIPLinear] = None
-        self.down_proj: Optional[CoastlineQTIPLinear] = None
+        self.gate_proj: Optional[CoastlineQuantLinear] = None
+        self.up_proj: Optional[CoastlineQuantLinear] = None
+        self.down_proj: Optional[CoastlineQuantLinear] = None
 
     def _can_use_dual_gemv(self, n_tok: int, variant: str) -> bool:
         if not self.use_dual_gemv or n_tok != 1:
@@ -1091,7 +1091,7 @@ class CoastlineSwiGLUMLP(nn.Module):
         if self.use_dual_gemv and _can_use_dual_v5_175(self.gate_proj, self.up_proj, n_tok, variant):
             dual_mode = "k_split" if self.intermediate_size <= 64 else "mt_per_sg"
             dual_sg = 5 if self.intermediate_size <= 64 else (4 if self.intermediate_size <= 2048 else 6)
-            gate_rot, up_rot = qtip_dual_gemv_v5_hyb_175(
+            gate_rot, up_rot = cquant_dual_gemv_v5_hyb_175(
                 x_rot,
                 self.gate_proj.w_packed,
                 self.gate_proj.lut_p1,
@@ -1107,7 +1107,7 @@ class CoastlineSwiGLUMLP(nn.Module):
                 mode=dual_mode,
             )
         elif self._can_use_dual_gemv(n_tok, variant):
-            gate_rot, up_rot = qtip_dual_gemv_175(
+            gate_rot, up_rot = cquant_dual_gemv_175(
                 x_rot,
                 self.gate_proj.w_packed,
                 self.gate_proj.lut,
@@ -1127,20 +1127,20 @@ class CoastlineSwiGLUMLP(nn.Module):
             up_rot = self.up_proj.forward_rot(x_rot, variant=variant)
 
         if self.intermediate_size == 17408:
-            m_rot = fused_mlp_rht_swiglu_rht_17408(
+            m_rot = fused_mlp_basis_swiglu_basis_17408(
                 gate_rot,
                 up_rot,
-                self.gate_proj.rht_left.signs,
-                self.gate_proj.rht_left.U_p_T,
-                self.down_proj.rht_right.signs,
-                self.down_proj.rht_right.U_p,
+                self.gate_proj.basis_left.signs,
+                self.gate_proj.basis_left.U_p_T,
+                self.down_proj.basis_right.signs,
+                self.down_proj.basis_right.U_p,
                 out_dtype=x_rot.dtype,
             )
         else:
-            gate = self.gate_proj.rht_left.apply_last_inv(gate_rot, out_dtype=x_rot.dtype)
-            up = self.up_proj.rht_left.apply_last_inv(up_rot, out_dtype=x_rot.dtype)
+            gate = self.gate_proj.basis_left.apply_last_inv(gate_rot, out_dtype=x_rot.dtype)
+            up = self.up_proj.basis_left.apply_last_inv(up_rot, out_dtype=x_rot.dtype)
             act = (nn.silu(gate.astype(mx.float32)) * up.astype(mx.float32)).astype(x_rot.dtype)
-            m_rot = self.down_proj.rht_right.apply_last(act, out_dtype=x_rot.dtype)
+            m_rot = self.down_proj.basis_right.apply_last(act, out_dtype=x_rot.dtype)
 
         return self.down_proj.forward_rot(m_rot, variant=variant)
 
@@ -1157,8 +1157,8 @@ class CoastlineDecoderLayer(nn.Module):
         self,
         config: CoastlineQwen38Config,
         layer_idx: int,
-        rht_hidden_L: Optional[KroneckerRHT1DMLX] = None,
-        rht_hidden_R: Optional[KroneckerRHT1DMLX] = None,
+        basis_hidden_L: Optional[OrthogonalBasis1DMLX] = None,
+        basis_hidden_R: Optional[OrthogonalBasis1DMLX] = None,
         use_dual_gemv: bool = True,
     ) -> None:
         super().__init__()
@@ -1179,15 +1179,15 @@ class CoastlineDecoderLayer(nn.Module):
 
         self.mlp = CoastlineSwiGLUMLP(config, use_dual_gemv=use_dual_gemv)
 
-        self.rht_hidden_L = (
-            rht_hidden_L
-            if rht_hidden_L is not None
-            else get_rht(self.hidden_size, config.backbone_left_seed)
+        self.basis_hidden_L = (
+            basis_hidden_L
+            if basis_hidden_L is not None
+            else get_ortho_basis(self.hidden_size, config.backbone_left_seed)
         )
-        self.rht_hidden_R = (
-            rht_hidden_R
-            if rht_hidden_R is not None
-            else get_rht(self.hidden_size, config.backbone_right_seed)
+        self.basis_hidden_R = (
+            basis_hidden_R
+            if basis_hidden_R is not None
+            else get_ortho_basis(self.hidden_size, config.backbone_right_seed)
         )
 
     @property
@@ -1198,28 +1198,28 @@ class CoastlineDecoderLayer(nn.Module):
     def post_attention_layernorm_w1(self) -> mx.array:
         return self.post_attention_layernorm.weight_plus_1
 
-    def _prologue_rmsnorm_rht(self, x: mx.array, norm: CoastlineZeroCenteredRMSNorm) -> mx.array:
+    def _prologue_rmsnorm_basis(self, x: mx.array, norm: CoastlineZeroCenteredRMSNorm) -> mx.array:
         if self.hidden_size == 5120:
-            return fused_rmsnorm_rht_forward_5120(
+            return fused_rmsnorm_basis_forward_5120(
                 x,
                 norm.weight_plus_1,
                 self.rms_norm_eps,
-                self.rht_hidden_R.signs,
-                self.rht_hidden_R.U_p,
+                self.basis_hidden_R.signs,
+                self.basis_hidden_R.U_p,
                 out_dtype=x.dtype,
             )
-        return self.rht_hidden_R.apply_last(norm(x), out_dtype=x.dtype)
+        return self.basis_hidden_R.apply_last(norm(x), out_dtype=x.dtype)
 
-    def _epilogue_rht_inv_residual(self, o_rot: mx.array, residual: mx.array) -> mx.array:
+    def _epilogue_basis_inv_residual(self, o_rot: mx.array, residual: mx.array) -> mx.array:
         if self.hidden_size == 5120:
-            return fused_rht_inv_residual_add_5120(
+            return fused_basis_inv_residual_add_5120(
                 o_rot,
                 residual,
-                self.rht_hidden_L.signs,
-                self.rht_hidden_L.U_p_T,
+                self.basis_hidden_L.signs,
+                self.basis_hidden_L.U_p_T,
                 out_dtype=residual.dtype,
             )
-        return residual + self.rht_hidden_L.apply_last_inv(o_rot, out_dtype=residual.dtype)
+        return residual + self.basis_hidden_L.apply_last_inv(o_rot, out_dtype=residual.dtype)
 
     def __call__(
         self,
@@ -1230,7 +1230,7 @@ class CoastlineDecoderLayer(nn.Module):
         capture_snapshots: bool = False,
     ) -> mx.array:
         # 1. Attention / GatedDeltaNet sub-block
-        x_rot = self._prologue_rmsnorm_rht(x, self.input_layernorm)
+        x_rot = self._prologue_rmsnorm_basis(x, self.input_layernorm)
         if self.is_linear:
             o_rot = self.linear_attn(
                 x_rot,
@@ -1241,17 +1241,17 @@ class CoastlineDecoderLayer(nn.Module):
             )
         else:
             o_rot = self.self_attn(x_rot, mask=mask, cache=cache, variant=variant)
-        h = self._epilogue_rht_inv_residual(o_rot, x)
+        h = self._epilogue_basis_inv_residual(o_rot, x)
 
         # 2. SwiGLU MLP sub-block
-        h_rot = self._prologue_rmsnorm_rht(h, self.post_attention_layernorm)
+        h_rot = self._prologue_rmsnorm_basis(h, self.post_attention_layernorm)
         d_rot = self.mlp(h_rot, variant=variant)
-        out = self._epilogue_rht_inv_residual(d_rot, h)
+        out = self._epilogue_basis_inv_residual(d_rot, h)
         return out
 
 
 class CoastlineQwen38Model(nn.Module):
-    """Full 64-layer Project Coastline Qwen3.8-27B MLX model (`1.767 bpw` QTIP)."""
+    """Full 64-layer Project Coastline Qwen3.8-27B MLX model (`1.767 bpw` Coastline)."""
 
     def __init__(
         self,
@@ -1262,23 +1262,23 @@ class CoastlineQwen38Model(nn.Module):
         super().__init__()
         self.config = config
         self.args = config  # Alias for `mlx_lm` utility interoperability
-        self.embed_tokens: Optional[CoastlineQTIPEmbedding] = None
+        self.embed_tokens: Optional[CoastlineQuantEmbedding] = None
 
-        rht_hidden_L = get_rht(config.hidden_size, config.backbone_left_seed)
-        rht_hidden_R = get_rht(config.hidden_size, config.backbone_right_seed)
+        basis_hidden_L = get_ortho_basis(config.hidden_size, config.backbone_left_seed)
+        basis_hidden_R = get_ortho_basis(config.hidden_size, config.backbone_right_seed)
 
         self.layers: List[CoastlineDecoderLayer] = [
             CoastlineDecoderLayer(
                 config=config,
                 layer_idx=i,
-                rht_hidden_L=rht_hidden_L,
-                rht_hidden_R=rht_hidden_R,
+                basis_hidden_L=basis_hidden_L,
+                basis_hidden_R=basis_hidden_R,
                 use_dual_gemv=use_dual_gemv,
             )
             for i in range(config.num_hidden_layers)
         ]
         self.norm = CoastlineZeroCenteredRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.lm_head: Optional[CoastlineQTIPLMHead] = None
+        self.lm_head: Optional[CoastlineQuantLMHead] = None
 
         self.ssm_idx: Optional[int] = next(
             (i for i, lyr in enumerate(self.layers) if lyr.is_linear), None
@@ -1456,7 +1456,7 @@ def load_coastline_from_safetensors_and_config(
         raise ValueError(f"Missing 'manifest_json' in safetensors metadata of {path}")
     manifest: Dict[str, Any] = json.loads(metadata["manifest_json"])
 
-    # Sync deterministic RHT seeds from manifest
+    # Sync deterministic Basis seeds from manifest
     bb_seed = int(manifest.get("backbone_seed", config.backbone_seed))
     em = manifest["embed_tokens"]
     hm = manifest["lm_head"]
@@ -1498,7 +1498,7 @@ def load_coastline_from_safetensors_and_config(
             row_alpha = _pop_scales(arrays, f"bb.{key}")
             bias = arrays.pop(f"bb.{key}.bias", None) if bm.get("has_bias", False) else None
 
-            lin = CoastlineQTIPLinear.from_raw_packed(
+            lin = CoastlineQuantLinear.from_raw_packed(
                 packed_raw=packed_raw,
                 lut=lut,
                 row_alpha=row_alpha,
@@ -1538,7 +1538,7 @@ def load_coastline_from_safetensors_and_config(
     emb_packed = arrays.pop("embed.packed")
     emb_lut = arrays.pop("embed.lut")
     emb_alpha = _pop_scales(arrays, "embed")
-    model.embed_tokens = CoastlineQTIPEmbedding(
+    model.embed_tokens = CoastlineQuantEmbedding(
         packed=emb_packed,
         lut=emb_lut,
         row_alpha=emb_alpha,
@@ -1556,7 +1556,7 @@ def load_coastline_from_safetensors_and_config(
     hd_packed = arrays.pop("head.packed")
     hd_lut = arrays.pop("head.lut")
     hd_alpha = _pop_scales(arrays, "head")
-    model.lm_head = CoastlineQTIPLMHead.from_raw_packed(
+    model.lm_head = CoastlineQuantLMHead.from_raw_packed(
         packed_raw=hd_packed,
         lut=hd_lut,
         row_alpha=hd_alpha,

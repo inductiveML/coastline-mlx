@@ -17,15 +17,15 @@ register-/threadgroup-resident Metal kernels with FP32 internal accumulation:
        that additionally records intermediate recurrent states after steps `0 .. T - 2`
        into `state_snaps[max(T - 1, 1), B, Hv, Dv, Dk]` for exact rollback.
 
-  2. `fused_rmsnorm_gated_rht_6144` (48 layers):
+  2. `fused_rmsnorm_gated_basis_6144` (48 layers):
        `H_R(6144).apply_last(RMSNormGated(x, z, weight, eps).reshape(*lead, 6144))`
-       using 8-lane sub-warp RMSNorm (NO `+ 1.0`!) + SiLU gate + Rademacher signs
-       + in-register `fwht_512_simd` + 24 KB TG-resident Paley-12 matvec.
+       using 8-lane sub-warp RMSNorm (NO `+ 1.0`!) + SiLU gate + SignVector signs
+       + in-register `fwht_512_simd` + 24 KB TG-resident Factor-12 matvec.
        Single 384-thread (12 SIMD-groups) kernel, 1 barrier, 16 live floats/thread.
 
-  3. `fused_attn_gate_rht_6144` (16 layers):
+  3. `fused_attn_gate_basis_6144` (16 layers):
        `H_R(6144).apply_last((attn_out * sigmoid(gate)).reshape(*lead, 6144))`
-       using striped coalesced I/O + `fwht_512_simd` + 24 KB TG-resident Paley-12 matvec.
+       using striped coalesced I/O + `fwht_512_simd` + 24 KB TG-resident Factor-12 matvec.
        Single 384-thread (12 SIMD-groups) kernel, 1 barrier, 0 TG bank conflicts.
 
   4. `fused_qknorm_rope_decode` (`L == 1`) & `fused_qknorm_rope_multi` (`L >= 1`):
@@ -77,7 +77,7 @@ static inline float coastline_softplus_f32(float x) {
 }
 """
 
-_FUSED_RHT_HEADER = _FWHT_HEADER + "\n" + _FUSED_MATH_HEADER
+_FUSED_Basis_HEADER = _FWHT_HEADER + "\n" + _FUSED_MATH_HEADER
 
 
 # ---------------------------------------------------------------------------
@@ -1110,12 +1110,12 @@ def fused_gated_delta_with_snapshots(
 
 
 # ==============================================================================
-# 2. Fused GatedDeltaNet RMSNormGated + Forward RHT (d = 6144 = 12 * 512)
+# 2. Fused GatedDeltaNet RMSNormGated + Forward Basis (d = 6144 = 12 * 512)
 # ==============================================================================
 
 
 @functools.lru_cache(maxsize=None)
-def _get_kernel_fused_rmsnorm_gated_rht_6144():
+def _get_kernel_fused_rmsnorm_gated_basis_6144():
     """Single-kernel `H_R(6144).apply_last(RMSNormGated(x, z, weight, eps))`.
 
     384 threads/TG (12 SIMD-groups x 32 lanes), 24 KB TG mem, 1 barrier.
@@ -1123,7 +1123,7 @@ def _get_kernel_fused_rmsnorm_gated_rht_6144():
     owns exactly one 128-dim head (`48 * 128 = 12 * 512 = 6144`) with 0-barrier
     RMSNorm, then runs `fwht_512_simd` in place (only 16 live floats/thread).
     Step 3 switches to striped layout (`col = i * 32 + lane`) for 0-bank-conflict
-    TG reads across the Paley-12 matvec and 100% unit-stride coalesced output writes.
+    TG reads across the Factor-12 matvec and 100% unit-stride coalesced output writes.
     """
     source = """
         const uint b_idx = threadgroup_position_in_grid.y;
@@ -1135,7 +1135,7 @@ def _get_kernel_fused_rmsnorm_gated_rht_6144():
         threadgroup float tg[6144];
 
         // Step 1: Load x in blocked layout (col = lane * 16 + i) for 8-lane sub-warp
-        // per 128-dim head (4 heads per 512-element Paley row).
+        // per 128-dim head (4 heads per 512-element Factor row).
         const uint blk_col_base = lane * 16u;
         const uint w_base = (lane & 7u) * 16u;
 
@@ -1157,7 +1157,7 @@ def _get_kernel_fused_rmsnorm_gated_rht_6144():
         // 1.0f / 128.0f == 0.0078125f (exact power-of-two IEEE float)
         const float inv_rms = metal::rsqrt(local_sq * 0.0078125f + eps_buf[0]);
 
-        // Apply raw weight (NO + 1.0!), SiLU(z), and Rademacher signs in place
+        // Apply raw weight (NO + 1.0!), SiLU(z), and SignVector signs in place
         MLX_MTL_PRAGMA_UNROLL
         for (uint i = 0u; i < 16u; ++i) {
             uint col = blk_col_base + i;
@@ -1177,7 +1177,7 @@ def _get_kernel_fused_rmsnorm_gated_rht_6144():
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Step 3: Paley-12 matvec in striped layout (0 TG bank conflicts + coalesced store)
+        // Step 3: Factor-12 matvec in striped layout (0 TG bank conflicts + coalesced store)
         float acc[16];
         MLX_MTL_PRAGMA_UNROLL
         for (uint i = 0u; i < 16u; ++i) {
@@ -1200,16 +1200,16 @@ def _get_kernel_fused_rmsnorm_gated_rht_6144():
     """
 
     return mx.fast.metal_kernel(
-        name="coastline_fused_rmsnorm_gated_rht_6144",
+        name="coastline_fused_rmsnorm_gated_basis_6144",
         input_names=["x", "z", "weight", "eps_buf", "signs", "U_p"],
         output_names=["out"],
         source=source,
-        header=_FUSED_RHT_HEADER,
+        header=_FUSED_Basis_HEADER,
         ensure_row_contiguous=True,
     )
 
 
-def fused_rmsnorm_gated_rht_6144(
+def fused_rmsnorm_gated_basis_6144(
     x: mx.array,
     z: mx.array,
     weight: mx.array,
@@ -1218,7 +1218,7 @@ def fused_rmsnorm_gated_rht_6144(
     U_p: mx.array,
     out_dtype: mx.Dtype | None = None,
 ) -> mx.array:
-    """Fused raw Gated RMSNorm (`48 x 128`, NO `+ 1.0`) + Forward RHT `H_R(6144)`.
+    """Fused raw Gated RMSNorm (`48 x 128`, NO `+ 1.0`) + Forward Basis `H_R(6144)`.
 
     Computes `H_R(6144).apply_last((rms_norm(x, weight, eps) * silu(z)).reshape(*lead, 6144))`
     in a single 384-thread, 24 KB TG-resident Metal kernel with FP32 internal precision.
@@ -1228,8 +1228,8 @@ def fused_rmsnorm_gated_rht_6144(
         z: `(*lead, 48, 128)` (or `(*lead, 6144)`) gate tensor.
         weight: `[128]` raw RMSNorm weight (NO `+ 1.0` added).
         eps: RMSNorm epsilon (e.g. `1e-6`).
-        signs: `[6144]` Rademacher signs from `H_R(6144)`.
-        U_p: `[12, 12]` unitary Paley-12 matrix from `H_R(6144)`.
+        signs: `[6144]` SignVector signs from `H_R(6144)`.
+        U_p: `[12, 12]` unitary Factor-12 matrix from `H_R(6144)`.
         out_dtype: Output dtype (defaults to `x.dtype`).
 
     Returns:
@@ -1272,7 +1272,7 @@ def fused_rmsnorm_gated_rht_6144(
 
     x_2d = x.reshape(n_rows, 6144)
     z_2d = z.reshape(n_rows, 6144)
-    kernel = _get_kernel_fused_rmsnorm_gated_rht_6144()
+    kernel = _get_kernel_fused_rmsnorm_gated_basis_6144()
     (y_2d,) = kernel(
         inputs=[
             x_2d,
@@ -1297,12 +1297,12 @@ def fused_rmsnorm_gated_rht_6144(
 
 
 # ==============================================================================
-# 3. Fused Full-Attention Sigmoid Gate + Forward RHT (d = 6144 = 12 * 512)
+# 3. Fused Full-Attention Sigmoid Gate + Forward Basis (d = 6144 = 12 * 512)
 # ==============================================================================
 
 
 @functools.lru_cache(maxsize=None)
-def _get_kernel_fused_attn_gate_rht_6144():
+def _get_kernel_fused_attn_gate_basis_6144():
     """Single-kernel `H_R(6144).apply_last(attn_out * sigmoid(gate))`.
 
     384 threads/TG (12 SIMD-groups x 32 lanes), 24 KB TG mem, 1 barrier.
@@ -1359,23 +1359,23 @@ def _get_kernel_fused_attn_gate_rht_6144():
     """
 
     return mx.fast.metal_kernel(
-        name="coastline_fused_attn_gate_rht_6144",
+        name="coastline_fused_attn_gate_basis_6144",
         input_names=["attn_out", "gate", "signs", "U_p"],
         output_names=["out"],
         source=source,
-        header=_FUSED_RHT_HEADER,
+        header=_FUSED_Basis_HEADER,
         ensure_row_contiguous=True,
     )
 
 
-def fused_attn_gate_rht_6144(
+def fused_attn_gate_basis_6144(
     attn_out: mx.array,
     gate: mx.array,
     signs: mx.array,
     U_p: mx.array,
     out_dtype: mx.Dtype | None = None,
 ) -> mx.array:
-    """Fused Full-Attention output sigmoid gate + Forward RHT `H_R(6144)`.
+    """Fused Full-Attention output sigmoid gate + Forward Basis `H_R(6144)`.
 
     Computes `H_R(6144).apply_last((attn_out * sigmoid(gate)).reshape(*lead, 6144))`
     in a single 384-thread, 24 KB TG-resident Metal kernel with FP32 internal precision.
@@ -1383,8 +1383,8 @@ def fused_attn_gate_rht_6144(
     Args:
         attn_out: `(*lead, 6144)` or `(*lead, 24, 256)` attention output.
         gate: `(*lead, 6144)` or `(*lead, 24, 256)` sigmoid gate tensor.
-        signs: `[6144]` Rademacher signs from `H_R(6144)`.
-        U_p: `[12, 12]` unitary Paley-12 matrix from `H_R(6144)`.
+        signs: `[6144]` SignVector signs from `H_R(6144)`.
+        U_p: `[12, 12]` unitary Factor-12 matrix from `H_R(6144)`.
         out_dtype: Output dtype (defaults to `attn_out.dtype`).
 
     Returns:
@@ -1425,7 +1425,7 @@ def fused_attn_gate_rht_6144(
 
     attn_2d = attn_out.reshape(n_rows, 6144)
     gate_2d = gate.reshape(n_rows, 6144)
-    kernel = _get_kernel_fused_attn_gate_rht_6144()
+    kernel = _get_kernel_fused_attn_gate_basis_6144()
     (y_2d,) = kernel(
         inputs=[attn_2d, gate_2d, _ensure_fp32(signs), _ensure_fp32(U_p)],
         output_shapes=[(n_rows, 6144)],
@@ -2053,8 +2053,8 @@ __all__ = [
     "fused_gdn_pre_delta_decode",
     "fused_gdn_pre_delta_multi",
     "fused_gated_delta_with_snapshots",
-    "fused_rmsnorm_gated_rht_6144",
-    "fused_attn_gate_rht_6144",
+    "fused_rmsnorm_gated_basis_6144",
+    "fused_attn_gate_basis_6144",
     "fused_qknorm_rope_decode",
     "fused_qknorm_rope_multi",
 ]

@@ -1,25 +1,28 @@
-"""Coastline MLX — Apple Silicon sub-2-bit inference runtime & OpenAI server by inductive.ml."""
+"""Coastline MLX — Apple Silicon sub-2.5-bit inference runtime & OpenAI server by inductive.ml."""
 
 from __future__ import annotations
 
 from coastline_mlx.hub import (
     DEFAULT_MODEL_ID,
     DEFAULT_MTP_MODEL_ID,
+    DEFAULT_QWEN4_MODEL_ID,
+    detect_model_arch,
+    load,
     load_eos_token_ids,
     load_model_and_tokenizer,
     resolve_model_dir,
     resolve_weights_path,
 )
 from coastline_mlx.layers import (
-    CoastlineQTIPEmbedding,
-    CoastlineQTIPLinear,
-    CoastlineQTIPLMHead,
+    CoastlineQuantEmbedding,
+    CoastlineQuantLinear,
+    CoastlineQuantLMHead,
 )
 from coastline_mlx.model import (
     CoastlineDecoderLayer,
     CoastlineFullAttention,
-    CoastlineGDNCache,
     CoastlineGatedDeltaNet,
+    CoastlineGDNCache,
     CoastlineQwen38Config,
     CoastlineQwen38Model,
     CoastlineRMSNormGated,
@@ -43,20 +46,32 @@ from coastline_mlx.mtp import (
     speculative_stream_generate,
     stream_generate_tokens,
 )
+from coastline_mlx.qwen4 import (
+    CoastlineQwen4Cache,
+    CoastlineQwen4Config,
+    CoastlineQwen4Model,
+    Qwen4Q4_0EngramTable,
+    get_host_memory_gib,
+    load_coastline_qwen4,
+    resolve_engram_mode,
+)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
     "DEFAULT_MODEL_ID",
+    "DEFAULT_QWEN4_MODEL_ID",
     "DEFAULT_MTP_MODEL_ID",
+    "detect_model_arch",
     "resolve_model_dir",
     "resolve_weights_path",
     "load_eos_token_ids",
     "load_model_and_tokenizer",
-    "CoastlineQTIPLinear",
-    "CoastlineQTIPEmbedding",
-    "CoastlineQTIPLMHead",
+    "load",
+    "CoastlineQuantLinear",
+    "CoastlineQuantEmbedding",
+    "CoastlineQuantLMHead",
     "CoastlineQwen38Config",
     "CoastlineZeroCenteredRMSNorm",
     "CoastlineRMSNormGated",
@@ -69,6 +84,13 @@ __all__ = [
     "load_coastline_from_safetensors_and_config",
     "load_coastline_27b_mlx",
     "rollback_hybrid_cache",
+    "CoastlineQwen4Config",
+    "CoastlineQwen4Cache",
+    "CoastlineQwen4Model",
+    "Qwen4Q4_0EngramTable",
+    "get_host_memory_gib",
+    "resolve_engram_mode",
+    "load_coastline_qwen4",
     "CoastlineMTPDrafter",
     "DraftResult",
     "SpeculativeStep",

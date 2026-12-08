@@ -42,6 +42,13 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
         help=f"Local model directory or Hugging Face repo ID (default: {DEFAULT_MODEL_ID})",
     )
     p.add_argument(
+        "--engram-mode",
+        type=str,
+        default="auto",
+        choices=["auto", "metal_nocopy", "cpu_mmap"],
+        help="Qwen4 Layer-2 Engram memory mode: auto (>=36 GiB -> metal_nocopy, <=32 GiB -> cpu_mmap)",
+    )
+    p.add_argument(
         "--mtp",
         dest="use_mtp",
         action="store_true",
@@ -145,6 +152,51 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Send raw prompt text without applying the tokenizer chat template",
     )
+    p_chat.add_argument(
+        "--enable-thinking",
+        dest="enable_thinking",
+        action="store_true",
+        default=None,
+        help="Enable thinking mode in chat templates that support it",
+    )
+    p_chat.add_argument(
+        "--no-thinking",
+        dest="enable_thinking",
+        action="store_false",
+        help="Disable thinking mode in chat templates that support it",
+    )
+
+    # 2b. generate (single-shot convenience alias)
+    p_gen = sub.add_parser(
+        "generate",
+        help="Generate a single completion from --prompt (non-interactive)",
+    )
+    _add_model_args(p_gen)
+    p_gen.add_argument("--prompt", type=str, required=True, help="Input prompt text")
+    p_gen.add_argument("--system", type=str, default=None, help="Optional system prompt")
+    p_gen.add_argument("--max-tokens", type=int, default=512, help="Maximum tokens to generate (default: 512)")
+    p_gen.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (default: 0.0 greedy)")
+    p_gen.add_argument("--top-p", type=float, default=0.95, help="Nucleus sampling top-p (default: 0.95)")
+    p_gen.add_argument("--top-k", type=int, default=20, help="Top-k sampling cutoff (default: 20)")
+    p_gen.add_argument("--seed", type=int, default=42, help="PRNG seed (default: 42)")
+    p_gen.add_argument(
+        "--no-chat-template",
+        action="store_true",
+        help="Send raw prompt text without applying the tokenizer chat template",
+    )
+    p_gen.add_argument(
+        "--enable-thinking",
+        dest="enable_thinking",
+        action="store_true",
+        default=None,
+        help="Enable thinking mode in chat templates that support it",
+    )
+    p_gen.add_argument(
+        "--no-thinking",
+        dest="enable_thinking",
+        action="store_false",
+        help="Disable thinking mode in chat templates that support it",
+    )
 
     # 3. bench
     p_bench = sub.add_parser(
@@ -229,6 +281,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         args.model,
         use_mtp=args.use_mtp,
         mtp_model=args.mtp_model,
+        engram_mode=args.engram_mode,
         verbose=True,
     )
     served_name = args.served_model_name or str(args.model)
@@ -260,14 +313,20 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         args.model,
         use_mtp=args.use_mtp,
         mtp_model=args.mtp_model,
+        engram_mode=args.engram_mode,
         verbose=True,
     )
 
     def _encode_messages(msgs: List[Dict[str, str]]) -> List[int]:
         if (not args.no_chat_template) and hasattr(tokenizer, "apply_chat_template"):
-            text = tokenizer.apply_chat_template(
-                msgs, tokenize=False, add_generation_prompt=True
-            )
+            kwargs: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+            if getattr(args, "enable_thinking", None) is not None:
+                kwargs["enable_thinking"] = bool(args.enable_thinking)
+            try:
+                text = tokenizer.apply_chat_template(msgs, **kwargs)
+            except TypeError:
+                kwargs.pop("enable_thinking", None)
+                text = tokenizer.apply_chat_template(msgs, **kwargs)
         else:
             text = msgs[-1]["content"]
         return tokenizer.encode(text, add_special_tokens=False)
@@ -353,6 +412,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         args.model,
         use_mtp=args.use_mtp,
         mtp_model=args.mtp_model,
+        engram_mode=args.engram_mode,
         verbose=True,
     )
 
@@ -510,7 +570,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "serve":
         return _cmd_serve(args)
-    if args.command == "chat":
+    if args.command in ("chat", "generate"):
         return _cmd_chat(args)
     if args.command == "bench":
         return _cmd_bench(args)

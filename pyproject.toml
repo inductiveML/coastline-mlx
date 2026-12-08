@@ -4,15 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "coastline-mlx"
-version = "0.1.0"
-description = "Apple Silicon MLX inference runtime, native MTP speculative engine, and OpenAI-compatible server for Coastline sub-2-bit Qwen3.8-27B models — built by inductive.ml"
+version = "0.2.0"
+description = "Apple Silicon MLX inference runtime, custom Metal megakernels, and OpenAI-compatible server for Coastline Qwen4-35B-A3B and Qwen3.8-27B models — built by inductive.ml"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
 authors = [
   { name = "inductive.ml" },
 ]
-keywords = ["mlx", "apple-silicon", "llm", "inference", "metal", "speculative-decoding", "qwen3.8", "openai-api"]
+keywords = ["mlx", "apple-silicon", "llm", "inference", "metal", "speculative-decoding", "qwen4", "qwen3.8", "openai-api"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: MacOS X",

@@ -1,7 +1,7 @@
-"""Ultra-fast Apple Silicon Metal QTIP GEMV / Small-Batch GEMM Kernel Suite for MLX.
+"""Ultra-fast Apple Silicon Metal Coastline GEMV / Small-Batch GEMM Kernel Suite for MLX.
 
-Computes rotated QTIP projections directly from bit-packed L=12 circular tail-biting
-trellis weights with zero materialized weight matrices for decode (B=1) and small-batch
+Computes rotated Coastline projections directly from bit-packed L=12 circular cyclic
+codebook weights with zero materialized weight matrices for decode (B=1) and small-batch
 (2 <= B <= 8), plus coalesced dense-unpack + MLX matmul for large-batch prefill:
 
     y_rot[b, r] = (sum_{c=0..n-1} x_rot[b, c] * lut[state_idx[r, c]]) * row_alpha[r]
@@ -11,22 +11,22 @@ with FP16 (`half`) 4,096-entry LUT (exact 8 KB per matrix) and native `extract_b
 register-window decoding (zero sequential dependency within each 8-weight half-row).
 
 Implemented Kernel Variants:
-  - V1 (`qtip_gemv_v1_raw`):         Raw disk `[m*n//256, 56/64]` uint8 baseline + TG LUT.
-  - V2 (`qtip_gemv_v2_soa_tg`):      Coalesced SoA uint32 + cooperative 8 KB TG LUT + Split-K.
-  - V3 (`qtip_gemv_v3_soa_l1`):      Coalesced SoA uint32 + direct L1/constant LUT + Split-K
+  - V1 (`cquant_gemv_v1_raw`):         Raw disk `[m*n//256, 56/64]` uint8 baseline + TG LUT.
+  - V2 (`cquant_gemv_v2_soa_tg`):      Coalesced SoA uint32 + cooperative 8 KB TG LUT + Split-K.
+  - V3 (`cquant_gemv_v3_soa_l1`):      Coalesced SoA uint32 + direct L1/constant LUT + Split-K
                                      (zero TG memory & zero barriers when `num_sg == 1`).
-  - V4 (`qtip_gemv_v4_vec`):         Wide coalesced `uint2` (1.75 bpw) / `uint4` (2.00 bpw)
+  - V4 (`cquant_gemv_v4_vec`):         Wide coalesced `uint2` (1.75 bpw) / `uint4` (2.00 bpw)
                                      loads + optional TG LUT + Split-K.
-  - V5 (`qtip_gemv_v5_hyb_175`,      M4 Max cold-DRAM champion: 0-divergence hybrid paired-LUT
-        `qtip_dual_gemv_v5_hyb_175`, dual-pipe (`tg_p1` 32 KB TG SRAM + `p2` 64 KB L1 for 1.75 bpw;
-        `qtip_gemv_v5_hyb_200`):     `tg_lut` 8 KB TG SRAM + `p2` 64 KB L1 for 2.00 bpw) with
+  - V5 (`cquant_gemv_v5_hyb_175`,      M4 Max cold-DRAM champion: 0-divergence hybrid paired-LUT
+        `cquant_dual_gemv_v5_hyb_175`, dual-pipe (`tg_p1` 32 KB TG SRAM + `p2` 64 KB L1 for 1.75 bpw;
+        `cquant_gemv_v5_hyb_200`):     `tg_lut` 8 KB TG SRAM + `p2` 64 KB L1 for 2.00 bpw) with
                                      2-way interleaved `float2` FMA & MT-per-SG / K-split scheduling.
-  - Dual (`qtip_dual_gemv_175`):     Legacy fused dual 1.75 bpw GEMV (fallback when `u2` or no paired LUTs).
-  - Small-B (`qtip_gemm_small_b`):   Weight-stationary fused GEMM for 2 <= B <= 8
+  - Dual (`cquant_dual_gemv_175`):     Legacy fused dual 1.75 bpw GEMV (fallback when `u2` or no paired LUTs).
+  - Small-B (`cquant_gemm_small_b`):   Weight-stationary fused GEMM for 2 <= B <= 8
                                      (with V5 `HYB-Paired` dual-pipe path when paired LUTs provided).
-  - Prefill (`qtip_unpack_soa_v5_to_dense` / `qtip_unpack_soa_to_dense` /
-             `qtip_unpack_raw_to_dense`): Fast vectorized dense unpack into `mx.matmul` + FP32 `row_alpha` for B > 8.
-  - Unified (`qtip_linear_rot`):     Automatic shape/batch/layout dispatcher prioritizing V5
+  - Prefill (`cquant_unpack_soa_v5_to_dense` / `cquant_unpack_soa_to_dense` /
+             `cquant_unpack_raw_to_dense`): Fast vectorized dense unpack into `mx.matmul` + FP32 `row_alpha` for B > 8.
+  - Unified (`cquant_linear_rot`):     Automatic shape/batch/layout dispatcher prioritizing V5
                                      `HYB-Paired` on B=1, `small_b` on 2 <= B <= 8, dense on B > 8.
 """
 
@@ -131,7 +131,7 @@ def _normalize_bpw(bpw: float) -> int:
         return 175
     if b == 2.000:
         return 200
-    raise ValueError(f"Unsupported QTIP bpw={bpw}; expected 1.75 or 2.00")
+    raise ValueError(f"Unsupported Coastline bpw={bpw}; expected 1.75 or 2.00")
 
 
 def _compile_opts(math_mode: str) -> Optional[Dict[str, str]]:
@@ -210,15 +210,15 @@ def build_paired_lut_200(lut: mx.array) -> mx.array:
 
 
 # ==============================================================================
-# 1. Shared Metal Headers (Bit-Exact Register-Window QTIP L=12 Decoders)
+# 1. Shared Metal Headers (Bit-Exact Register-Window Coastline L=12 Decoders)
 # ==============================================================================
 
-_QTIP_GEMV_HEADER = r"""
+_Coastline_GEMV_HEADER = r"""
 #include <metal_stdlib>
 #include <metal_simdgroup>
 using namespace metal;
 
-inline uint32_t qtip_bswap32(uint32_t v) {
+inline uint32_t cquant_bswap32(uint32_t v) {
     return ((v & 0x000000FFu) << 24) |
            ((v & 0x0000FF00u) <<  8) |
            ((v & 0x00FF0000u) >>  8) |
@@ -229,7 +229,7 @@ inline uint32_t qtip_bswap32(uint32_t v) {
 // 1.75 bpw: 8-weight half-row FMA (s_t = [2,2,2,1, 2,2,2,1] -> 14 bits -> w26)
 // Two interleaved FMA chains break serial latency while keeping 1 extra reg.
 // -----------------------------------------------------------------------------
-inline float qtip175_halfrow_tg(
+inline float cquant175_halfrow_tg(
     uint32_t w26,
     const threadgroup half* lut,
     float x0, float x1, float x2, float x3,
@@ -247,7 +247,7 @@ inline float qtip175_halfrow_tg(
     return acc + p1;
 }
 
-inline float qtip175_halfrow_dev(
+inline float cquant175_halfrow_dev(
     uint32_t w26,
     const device half* lut,
     float x0, float x1, float x2, float x3,
@@ -266,7 +266,7 @@ inline float qtip175_halfrow_dev(
 }
 
 // Decode 8 rows (16 half-rows = 224 bits = 7 uint32 big-endian words u0..u6)
-inline void qtip175_8rows_tg(
+inline void cquant175_8rows_tg(
     uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
     uint32_t u4, uint32_t u5, uint32_t u6,
     thread uint32_t& s,
@@ -277,56 +277,56 @@ inline void qtip175_8rows_tg(
     uint32_t w26;
     // Row 0: h=0, h=1
     w26 = ((s & 0xFFFu) << 14) | (u0 >> 18);
-    acc8[0] = qtip175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[0]);
+    acc8[0] = cquant175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[0]);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u0, 4, 14);
-    acc8[0] = qtip175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[0]);
+    acc8[0] = cquant175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[0]);
 
     // Row 1: h=2, h=3
     w26 = ((w26 & 0xFFFu) << 14) | (((u0 & 0xFu) << 10) | (u1 >> 22));
-    acc8[1] = qtip175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[1]);
+    acc8[1] = cquant175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[1]);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u1, 8, 14);
-    acc8[1] = qtip175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[1]);
+    acc8[1] = cquant175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[1]);
 
     // Row 2: h=4, h=5
     w26 = ((w26 & 0xFFFu) << 14) | (((u1 & 0xFFu) << 6) | (u2 >> 26));
-    acc8[2] = qtip175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[2]);
+    acc8[2] = cquant175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[2]);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u2, 12, 14);
-    acc8[2] = qtip175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[2]);
+    acc8[2] = cquant175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[2]);
 
     // Row 3: h=6, h=7
     w26 = ((w26 & 0xFFFu) << 14) | (((u2 & 0xFFFu) << 2) | (u3 >> 30));
-    acc8[3] = qtip175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[3]);
+    acc8[3] = cquant175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[3]);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u3, 16, 14);
-    acc8[3] = qtip175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[3]);
+    acc8[3] = cquant175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[3]);
 
     // Row 4: h=8, h=9
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u3, 2, 14);
-    acc8[4] = qtip175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[4]);
+    acc8[4] = cquant175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[4]);
     w26 = ((w26 & 0xFFFu) << 14) | (((u3 & 0x3u) << 12) | (u4 >> 20));
-    acc8[4] = qtip175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[4]);
+    acc8[4] = cquant175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[4]);
 
     // Row 5: h=10, h=11
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u4, 6, 14);
-    acc8[5] = qtip175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[5]);
+    acc8[5] = cquant175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[5]);
     w26 = ((w26 & 0xFFFu) << 14) | (((u4 & 0x3Fu) << 8) | (u5 >> 24));
-    acc8[5] = qtip175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[5]);
+    acc8[5] = cquant175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[5]);
 
     // Row 6: h=12, h=13
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u5, 10, 14);
-    acc8[6] = qtip175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[6]);
+    acc8[6] = cquant175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[6]);
     w26 = ((w26 & 0xFFFu) << 14) | (((u5 & 0x3FFu) << 4) | (u6 >> 28));
-    acc8[6] = qtip175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[6]);
+    acc8[6] = cquant175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[6]);
 
     // Row 7: h=14, h=15
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u6, 14, 14);
-    acc8[7] = qtip175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[7]);
+    acc8[7] = cquant175_halfrow_tg(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[7]);
     w26 = ((w26 & 0xFFFu) << 14) | (u6 & 0x3FFFu);
-    acc8[7] = qtip175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[7]);
+    acc8[7] = cquant175_halfrow_tg(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[7]);
 
     s = w26;
 }
 
-inline void qtip175_8rows_dev(
+inline void cquant175_8rows_dev(
     uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
     uint32_t u4, uint32_t u5, uint32_t u6,
     thread uint32_t& s,
@@ -337,51 +337,51 @@ inline void qtip175_8rows_dev(
     uint32_t w26;
     // Row 0: h=0, h=1
     w26 = ((s & 0xFFFu) << 14) | (u0 >> 18);
-    acc8[0] = qtip175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[0]);
+    acc8[0] = cquant175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[0]);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u0, 4, 14);
-    acc8[0] = qtip175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[0]);
+    acc8[0] = cquant175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[0]);
 
     // Row 1: h=2, h=3
     w26 = ((w26 & 0xFFFu) << 14) | (((u0 & 0xFu) << 10) | (u1 >> 22));
-    acc8[1] = qtip175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[1]);
+    acc8[1] = cquant175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[1]);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u1, 8, 14);
-    acc8[1] = qtip175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[1]);
+    acc8[1] = cquant175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[1]);
 
     // Row 2: h=4, h=5
     w26 = ((w26 & 0xFFFu) << 14) | (((u1 & 0xFFu) << 6) | (u2 >> 26));
-    acc8[2] = qtip175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[2]);
+    acc8[2] = cquant175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[2]);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u2, 12, 14);
-    acc8[2] = qtip175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[2]);
+    acc8[2] = cquant175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[2]);
 
     // Row 3: h=6, h=7
     w26 = ((w26 & 0xFFFu) << 14) | (((u2 & 0xFFFu) << 2) | (u3 >> 30));
-    acc8[3] = qtip175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[3]);
+    acc8[3] = cquant175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[3]);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u3, 16, 14);
-    acc8[3] = qtip175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[3]);
+    acc8[3] = cquant175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[3]);
 
     // Row 4: h=8, h=9
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u3, 2, 14);
-    acc8[4] = qtip175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[4]);
+    acc8[4] = cquant175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[4]);
     w26 = ((w26 & 0xFFFu) << 14) | (((u3 & 0x3u) << 12) | (u4 >> 20));
-    acc8[4] = qtip175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[4]);
+    acc8[4] = cquant175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[4]);
 
     // Row 5: h=10, h=11
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u4, 6, 14);
-    acc8[5] = qtip175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[5]);
+    acc8[5] = cquant175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[5]);
     w26 = ((w26 & 0xFFFu) << 14) | (((u4 & 0x3Fu) << 8) | (u5 >> 24));
-    acc8[5] = qtip175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[5]);
+    acc8[5] = cquant175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[5]);
 
     // Row 6: h=12, h=13
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u5, 10, 14);
-    acc8[6] = qtip175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[6]);
+    acc8[6] = cquant175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[6]);
     w26 = ((w26 & 0xFFFu) << 14) | (((u5 & 0x3FFu) << 4) | (u6 >> 28));
-    acc8[6] = qtip175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[6]);
+    acc8[6] = cquant175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[6]);
 
     // Row 7: h=14, h=15
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u6, 14, 14);
-    acc8[7] = qtip175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[7]);
+    acc8[7] = cquant175_halfrow_dev(w26, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc8[7]);
     w26 = ((w26 & 0xFFFu) << 14) | (u6 & 0x3FFFu);
-    acc8[7] = qtip175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[7]);
+    acc8[7] = cquant175_halfrow_dev(w26, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc8[7]);
 
     s = w26;
 }
@@ -389,7 +389,7 @@ inline void qtip175_8rows_dev(
 // -----------------------------------------------------------------------------
 // 2.00 bpw: 16-weight full-row FMA from 1 uint32 word (s_t = [2]*16 -> two w28)
 // -----------------------------------------------------------------------------
-inline float qtip200_halfrow_tg(
+inline float cquant200_halfrow_tg(
     uint32_t w28,
     const threadgroup half* lut,
     float x0, float x1, float x2, float x3,
@@ -407,7 +407,7 @@ inline float qtip200_halfrow_tg(
     return acc + p1;
 }
 
-inline float qtip200_halfrow_dev(
+inline float cquant200_halfrow_dev(
     uint32_t w28,
     const device half* lut,
     float x0, float x1, float x2, float x3,
@@ -425,7 +425,7 @@ inline float qtip200_halfrow_dev(
     return acc + p1;
 }
 
-inline float qtip200_row_tg(
+inline float cquant200_row_tg(
     uint32_t u,
     thread uint32_t& s,
     const threadgroup half* lut,
@@ -433,14 +433,14 @@ inline float qtip200_row_tg(
     float acc)
 {
     uint32_t w28 = ((s & 0xFFFu) << 16) | (u >> 16);
-    acc = qtip200_halfrow_tg(w28, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc);
+    acc = cquant200_halfrow_tg(w28, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc);
     w28 = ((w28 & 0xFFFu) << 16) | (u & 0xFFFFu);
-    acc = qtip200_halfrow_tg(w28, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc);
+    acc = cquant200_halfrow_tg(w28, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc);
     s = w28;
     return acc;
 }
 
-inline float qtip200_row_dev(
+inline float cquant200_row_dev(
     uint32_t u,
     thread uint32_t& s,
     const device half* lut,
@@ -448,16 +448,16 @@ inline float qtip200_row_dev(
     float acc)
 {
     uint32_t w28 = ((s & 0xFFFu) << 16) | (u >> 16);
-    acc = qtip200_halfrow_dev(w28, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc);
+    acc = cquant200_halfrow_dev(w28, lut, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], acc);
     w28 = ((w28 & 0xFFFu) << 16) | (u & 0xFFFFu);
-    acc = qtip200_halfrow_dev(w28, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc);
+    acc = cquant200_halfrow_dev(w28, lut, x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], acc);
     s = w28;
     return acc;
 }
 """
 
 
-_QTIP_V5_HYB_HEADER = r"""
+_Coastline_V5_HYB_HEADER = r"""
 #include <metal_stdlib>
 #include <metal_simdgroup>
 using namespace metal;
@@ -465,13 +465,13 @@ using namespace metal;
 // -----------------------------------------------------------------------------
 // Vectorized 128-bit activation loaders (`xp` is always >= 16B aligned on N%512)
 // -----------------------------------------------------------------------------
-inline float2 qtip_unpack_bf16x2_to_f32(uint32_t w) {
+inline float2 cquant_unpack_bf16x2_to_f32(uint32_t w) {
     ushort2 u = as_type<ushort2>(w);
     return float2(float(as_type<bfloat16_t>(u.x)), float(as_type<bfloat16_t>(u.y)));
 }
 
 template <typename T_IN>
-inline void qtip_load_x8(
+inline void cquant_load_x8(
     const device T_IN* xp,
     thread float2& x0, thread float2& x1, thread float2& x2, thread float2& x3)
 {
@@ -482,7 +482,7 @@ inline void qtip_load_x8(
 }
 
 template <>
-inline void qtip_load_x8<half>(
+inline void cquant_load_x8<half>(
     const device half* xp,
     thread float2& x0, thread float2& x1, thread float2& x2, thread float2& x3)
 {
@@ -494,19 +494,19 @@ inline void qtip_load_x8<half>(
 }
 
 template <>
-inline void qtip_load_x8<bfloat16_t>(
+inline void cquant_load_x8<bfloat16_t>(
     const device bfloat16_t* xp,
     thread float2& x0, thread float2& x1, thread float2& x2, thread float2& x3)
 {
     const uint4 q = *(reinterpret_cast<const device uint4*>(xp));
-    x0 = qtip_unpack_bf16x2_to_f32(q.x);
-    x1 = qtip_unpack_bf16x2_to_f32(q.y);
-    x2 = qtip_unpack_bf16x2_to_f32(q.z);
-    x3 = qtip_unpack_bf16x2_to_f32(q.w);
+    x0 = cquant_unpack_bf16x2_to_f32(q.x);
+    x1 = cquant_unpack_bf16x2_to_f32(q.y);
+    x2 = cquant_unpack_bf16x2_to_f32(q.z);
+    x3 = cquant_unpack_bf16x2_to_f32(q.w);
 }
 
 template <>
-inline void qtip_load_x8<float>(
+inline void cquant_load_x8<float>(
     const device float* xp,
     thread float2& x0, thread float2& x1, thread float2& x2, thread float2& x3)
 {
@@ -520,13 +520,13 @@ inline void qtip_load_x8<float>(
 }
 
 template <typename T_IN>
-inline void qtip_load_x16(
+inline void cquant_load_x16(
     const device T_IN* xp,
     thread float2& x0, thread float2& x1, thread float2& x2, thread float2& x3,
     thread float2& x4, thread float2& x5, thread float2& x6, thread float2& x7)
 {
-    qtip_load_x8<T_IN>(xp,      x0, x1, x2, x3);
-    qtip_load_x8<T_IN>(xp + 8,  x4, x5, x6, x7);
+    cquant_load_x8<T_IN>(xp,      x0, x1, x2, x3);
+    cquant_load_x8<T_IN>(xp + 8,  x4, x5, x6, x7);
 }
 
 // -----------------------------------------------------------------------------
@@ -535,7 +535,7 @@ inline void qtip_load_x16(
 //   - (t2, t3) & (t6, t7) read UNCONDITIONALLY from 32 KB TG `tg_p1` (13-bit pair)
 //   - 2-way interleaved float2 FMA -> exact FP32 accuracy (~1.9e-6) & peak M4 Max ALU/LSU
 // -----------------------------------------------------------------------------
-inline float qtip175_row_hyb(
+inline float cquant175_row_hyb(
     uint32_t w0,
     uint32_t w1,
     const threadgroup half2* tg_p1,
@@ -559,7 +559,7 @@ inline float qtip175_row_hyb(
 }
 
 // Scalarized 8-row accumulator decode (explicit scalar float refs avoid AGX array spills)
-inline void qtip175_8rows_hyb_scalar(
+inline void cquant175_8rows_hyb_scalar(
     uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
     uint32_t u4, uint32_t u5, uint32_t u6,
     thread uint32_t& s,
@@ -575,42 +575,42 @@ inline void qtip175_8rows_hyb_scalar(
     // Row 0: h=0, h=1
     w0 = ((s  & 0xFFFu) << 14) | (u0 >> 18);
     w1 = ((w0 & 0xFFFu) << 14) | extract_bits(u0, 4, 14);
-    a0 = qtip175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a0);
+    a0 = cquant175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a0);
 
     // Row 1: h=2, h=3
     w0 = ((w1 & 0xFFFu) << 14) | (((u0 & 0xFu) << 10) | (u1 >> 22));
     w1 = ((w0 & 0xFFFu) << 14) | extract_bits(u1, 8, 14);
-    a1 = qtip175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a1);
+    a1 = cquant175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a1);
 
     // Row 2: h=4, h=5
     w0 = ((w1 & 0xFFFu) << 14) | (((u1 & 0xFFu) << 6) | (u2 >> 26));
     w1 = ((w0 & 0xFFFu) << 14) | extract_bits(u2, 12, 14);
-    a2 = qtip175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a2);
+    a2 = cquant175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a2);
 
     // Row 3: h=6, h=7
     w0 = ((w1 & 0xFFFu) << 14) | (((u2 & 0xFFFu) << 2) | (u3 >> 30));
     w1 = ((w0 & 0xFFFu) << 14) | extract_bits(u3, 16, 14);
-    a3 = qtip175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a3);
+    a3 = cquant175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a3);
 
     // Row 4: h=8, h=9
     w0 = ((w1 & 0xFFFu) << 14) | extract_bits(u3, 2, 14);
     w1 = ((w0 & 0xFFFu) << 14) | (((u3 & 0x3u) << 12) | (u4 >> 20));
-    a4 = qtip175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a4);
+    a4 = cquant175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a4);
 
     // Row 5: h=10, h=11
     w0 = ((w1 & 0xFFFu) << 14) | extract_bits(u4, 6, 14);
     w1 = ((w0 & 0xFFFu) << 14) | (((u4 & 0x3Fu) << 8) | (u5 >> 24));
-    a5 = qtip175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a5);
+    a5 = cquant175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a5);
 
     // Row 6: h=12, h=13
     w0 = ((w1 & 0xFFFu) << 14) | extract_bits(u5, 10, 14);
     w1 = ((w0 & 0xFFFu) << 14) | (((u5 & 0x3FFu) << 4) | (u6 >> 28));
-    a6 = qtip175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a6);
+    a6 = cquant175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a6);
 
     // Row 7: h=14, h=15
     w0 = ((w1 & 0xFFFu) << 14) | extract_bits(u6, 14, 14);
     w1 = ((w0 & 0xFFFu) << 14) | (u6 & 0x3FFFu);
-    a7 = qtip175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a7);
+    a7 = cquant175_row_hyb(w0, w1, tg_p1, p2, x0, x1, x2, x3, x4, x5, x6, x7, a7);
 
     s = w1;
 }
@@ -620,7 +620,7 @@ inline void qtip175_8rows_hyb_scalar(
 // across B_TILE rows + vectorized 128-bit activation loads
 // -----------------------------------------------------------------------------
 template <typename T_IN, int B_TILE>
-inline void qtip175_halfrow_batch_hyb(
+inline void cquant175_halfrow_batch_hyb(
     uint32_t w26,
     const threadgroup half2* tg_p1,
     const device half2* p2,
@@ -643,7 +643,7 @@ inline void qtip175_halfrow_batch_hyb(
         if (bi < B_dim) {
             const device T_IN* xp = x_rot + (size_t)bi * N_dim + col_off;
             float2 x0, x1, x2, x3;
-            qtip_load_x8<T_IN>(xp, x0, x1, x2, x3);
+            cquant_load_x8<T_IN>(xp, x0, x1, x2, x3);
             float2 t0 = v0 * x0;
             float2 t1 = v1 * x1;
             t0 = fma(v2, x2, t0);
@@ -655,7 +655,7 @@ inline void qtip175_halfrow_batch_hyb(
 }
 
 template <typename T_IN, int B_TILE>
-inline void qtip175_8rows_batch_hyb(
+inline void cquant175_8rows_batch_hyb(
     uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
     uint32_t u4, uint32_t u5, uint32_t u6,
     thread uint32_t& s,
@@ -668,44 +668,44 @@ inline void qtip175_8rows_batch_hyb(
 {
     uint32_t w26;
     w26 = ((s & 0xFFFu) << 14) | (u0 >> 18);
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 0u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 0u);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u0, 4, 14);
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 0u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 0u);
 
     w26 = ((w26 & 0xFFFu) << 14) | (((u0 & 0xFu) << 10) | (u1 >> 22));
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 1u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 1u);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u1, 8, 14);
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 1u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 1u);
 
     w26 = ((w26 & 0xFFFu) << 14) | (((u1 & 0xFFu) << 6) | (u2 >> 26));
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 2u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 2u);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u2, 12, 14);
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 2u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 2u);
 
     w26 = ((w26 & 0xFFFu) << 14) | (((u2 & 0xFFFu) << 2) | (u3 >> 30));
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 3u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 3u);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u3, 16, 14);
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 3u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 3u);
 
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u3, 2, 14);
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 4u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 4u);
     w26 = ((w26 & 0xFFFu) << 14) | (((u3 & 0x3u) << 12) | (u4 >> 20));
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 4u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 4u);
 
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u4, 6, 14);
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 5u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 5u);
     w26 = ((w26 & 0xFFFu) << 14) | (((u4 & 0x3Fu) << 8) | (u5 >> 24));
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 5u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 5u);
 
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u5, 10, 14);
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 6u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 6u);
     w26 = ((w26 & 0xFFFu) << 14) | (((u5 & 0x3FFu) << 4) | (u6 >> 28));
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 6u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 6u);
 
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u6, 14, 14);
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 7u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, row_off + 7u);
     w26 = ((w26 & 0xFFFu) << 14) | (u6 & 0x3FFFu);
-    qtip175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 7u);
+    cquant175_halfrow_batch_hyb<T_IN, B_TILE>(w26, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row_off + 7u);
 
     s = w26;
 }
@@ -715,7 +715,7 @@ inline void qtip175_8rows_batch_hyb(
 //   - (t0, t1) & (t4, t5) read UNCONDITIONALLY from 64 KB L1 `p2` (14-bit pair)
 //   - (t2, t3) & (t6, t7) read UNCONDITIONALLY from 8 KB TG `tg_lut` (12-bit)
 // -----------------------------------------------------------------------------
-inline float qtip200_row_hyb(
+inline float cquant200_row_hyb(
     uint32_t u,
     thread uint32_t& s,
     const threadgroup half* tg_lut,
@@ -748,13 +748,13 @@ inline float qtip200_row_hyb(
 """
 
 
-_QTIP_SMALLB_HEADER = r"""
+_Coastline_SMALLB_HEADER = r"""
 #include <metal_stdlib>
 #include <metal_simdgroup>
 using namespace metal;
 
 template <typename T_IN, int B_TILE>
-inline void qtip175_halfrow_batch_tg(
+inline void cquant175_halfrow_batch_tg(
     uint32_t w26,
     const threadgroup half* lut,
     const device T_IN* x_rot,
@@ -794,7 +794,7 @@ inline void qtip175_halfrow_batch_tg(
 }
 
 template <typename T_IN, int B_TILE>
-inline void qtip175_halfrow_batch_dev(
+inline void cquant175_halfrow_batch_dev(
     uint32_t w26,
     const device half* lut,
     const device T_IN* x_rot,
@@ -834,7 +834,7 @@ inline void qtip175_halfrow_batch_dev(
 }
 
 template <typename T_IN, int B_TILE>
-inline void qtip175_8rows_batch_tg(
+inline void cquant175_8rows_batch_tg(
     uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
     uint32_t u4, uint32_t u5, uint32_t u6,
     thread uint32_t& s,
@@ -845,49 +845,49 @@ inline void qtip175_8rows_batch_tg(
 {
     uint32_t w26;
     w26 = ((s & 0xFFFu) << 14) | (u0 >> 18);
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 0u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 0u);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u0, 4, 14);
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 0u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 0u);
 
     w26 = ((w26 & 0xFFFu) << 14) | (((u0 & 0xFu) << 10) | (u1 >> 22));
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 1u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 1u);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u1, 8, 14);
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 1u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 1u);
 
     w26 = ((w26 & 0xFFFu) << 14) | (((u1 & 0xFFu) << 6) | (u2 >> 26));
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 2u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 2u);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u2, 12, 14);
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 2u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 2u);
 
     w26 = ((w26 & 0xFFFu) << 14) | (((u2 & 0xFFFu) << 2) | (u3 >> 30));
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 3u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 3u);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u3, 16, 14);
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 3u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 3u);
 
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u3, 2, 14);
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 4u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 4u);
     w26 = ((w26 & 0xFFFu) << 14) | (((u3 & 0x3u) << 12) | (u4 >> 20));
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 4u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 4u);
 
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u4, 6, 14);
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 5u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 5u);
     w26 = ((w26 & 0xFFFu) << 14) | (((u4 & 0x3Fu) << 8) | (u5 >> 24));
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 5u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 5u);
 
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u5, 10, 14);
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 6u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 6u);
     w26 = ((w26 & 0xFFFu) << 14) | (((u5 & 0x3FFu) << 4) | (u6 >> 28));
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 6u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 6u);
 
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u6, 14, 14);
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 7u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 7u);
     w26 = ((w26 & 0xFFFu) << 14) | (u6 & 0x3FFFu);
-    qtip175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 7u);
+    cquant175_halfrow_batch_tg<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 7u);
     s = w26;
 }
 
 template <typename T_IN, int B_TILE>
-inline void qtip175_8rows_batch_dev(
+inline void cquant175_8rows_batch_dev(
     uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
     uint32_t u4, uint32_t u5, uint32_t u6,
     thread uint32_t& s,
@@ -898,49 +898,49 @@ inline void qtip175_8rows_batch_dev(
 {
     uint32_t w26;
     w26 = ((s & 0xFFFu) << 14) | (u0 >> 18);
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 0u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 0u);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u0, 4, 14);
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 0u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 0u);
 
     w26 = ((w26 & 0xFFFu) << 14) | (((u0 & 0xFu) << 10) | (u1 >> 22));
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 1u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 1u);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u1, 8, 14);
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 1u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 1u);
 
     w26 = ((w26 & 0xFFFu) << 14) | (((u1 & 0xFFu) << 6) | (u2 >> 26));
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 2u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 2u);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u2, 12, 14);
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 2u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 2u);
 
     w26 = ((w26 & 0xFFFu) << 14) | (((u2 & 0xFFFu) << 2) | (u3 >> 30));
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 3u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 3u);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u3, 16, 14);
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 3u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 3u);
 
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u3, 2, 14);
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 4u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 4u);
     w26 = ((w26 & 0xFFFu) << 14) | (((u3 & 0x3u) << 12) | (u4 >> 20));
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 4u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 4u);
 
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u4, 6, 14);
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 5u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 5u);
     w26 = ((w26 & 0xFFFu) << 14) | (((u4 & 0x3Fu) << 8) | (u5 >> 24));
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 5u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 5u);
 
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u5, 10, 14);
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 6u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 6u);
     w26 = ((w26 & 0xFFFu) << 14) | (((u5 & 0x3FFu) << 4) | (u6 >> 28));
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 6u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 6u);
 
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u6, 14, 14);
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 7u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base, acc, 7u);
     w26 = ((w26 & 0xFFFu) << 14) | (u6 & 0x3FFFu);
-    qtip175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 7u);
+    cquant175_halfrow_batch_dev<T_IN, B_TILE>(w26, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, 7u);
     s = w26;
 }
 
 template <typename T_IN, int B_TILE>
-inline void qtip200_halfrow_batch_tg(
+inline void cquant200_halfrow_batch_tg(
     uint32_t w28,
     const threadgroup half* lut,
     const device T_IN* x_rot,
@@ -980,7 +980,7 @@ inline void qtip200_halfrow_batch_tg(
 }
 
 template <typename T_IN, int B_TILE>
-inline void qtip200_halfrow_batch_dev(
+inline void cquant200_halfrow_batch_dev(
     uint32_t w28,
     const device half* lut,
     const device T_IN* x_rot,
@@ -1020,7 +1020,7 @@ inline void qtip200_halfrow_batch_dev(
 }
 
 template <typename T_IN, int B_TILE>
-inline void qtip200_row_batch_tg(
+inline void cquant200_row_batch_tg(
     uint32_t u,
     thread uint32_t& s,
     const threadgroup half* lut,
@@ -1030,14 +1030,14 @@ inline void qtip200_row_batch_tg(
     uint row)
 {
     uint32_t w28 = ((s & 0xFFFu) << 16) | (u >> 16);
-    qtip200_halfrow_batch_tg<T_IN, B_TILE>(w28, lut, x_rot, B_dim, N_dim, b0, col_base, acc, row);
+    cquant200_halfrow_batch_tg<T_IN, B_TILE>(w28, lut, x_rot, B_dim, N_dim, b0, col_base, acc, row);
     w28 = ((w28 & 0xFFFu) << 16) | (u & 0xFFFFu);
-    qtip200_halfrow_batch_tg<T_IN, B_TILE>(w28, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row);
+    cquant200_halfrow_batch_tg<T_IN, B_TILE>(w28, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row);
     s = w28;
 }
 
 template <typename T_IN, int B_TILE>
-inline void qtip200_row_batch_dev(
+inline void cquant200_row_batch_dev(
     uint32_t u,
     thread uint32_t& s,
     const device half* lut,
@@ -1047,19 +1047,19 @@ inline void qtip200_row_batch_dev(
     uint row)
 {
     uint32_t w28 = ((s & 0xFFFu) << 16) | (u >> 16);
-    qtip200_halfrow_batch_dev<T_IN, B_TILE>(w28, lut, x_rot, B_dim, N_dim, b0, col_base, acc, row);
+    cquant200_halfrow_batch_dev<T_IN, B_TILE>(w28, lut, x_rot, B_dim, N_dim, b0, col_base, acc, row);
     w28 = ((w28 & 0xFFFu) << 16) | (u & 0xFFFFu);
-    qtip200_halfrow_batch_dev<T_IN, B_TILE>(w28, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row);
+    cquant200_halfrow_batch_dev<T_IN, B_TILE>(w28, lut, x_rot, B_dim, N_dim, b0, col_base + 8u, acc, row);
     s = w28;
 }
 """
 
 
-_QTIP_DENSE_HEADER = r"""
+_Coastline_DENSE_HEADER = r"""
 #include <metal_stdlib>
 using namespace metal;
 
-inline uint32_t qtip_bswap32_d(uint32_t v) {
+inline uint32_t cquant_bswap32_d(uint32_t v) {
     return ((v & 0x000000FFu) << 24) |
            ((v & 0x0000FF00u) <<  8) |
            ((v & 0x00FF0000u) >>  8) |
@@ -1072,14 +1072,14 @@ inline uint32_t qtip_bswap32_d(uint32_t v) {
 //   - bfloat16_t: 1 x uint4 store (16B = 8 bfloat16)
 //   - float:      2 x float4 stores (32B = 8 float)
 // -----------------------------------------------------------------------------
-inline uint32_t qtip_pack_bf16x2(half2 v) {
+inline uint32_t cquant_pack_bf16x2(half2 v) {
     ushort lo = as_type<ushort>(bfloat16_t(float(v.x)));
     ushort hi = as_type<ushort>(bfloat16_t(float(v.y)));
     return as_type<uint32_t>(ushort2(lo, hi));
 }
 
 template <typename T_OUT>
-inline void qtip_store_row8(
+inline void cquant_store_row8(
     device T_OUT* dst, half2 v0, half2 v1, half2 v2, half2 v3)
 {
     dst[0] = T_OUT(float(v0.x));
@@ -1093,7 +1093,7 @@ inline void qtip_store_row8(
 }
 
 template <>
-inline void qtip_store_row8<half>(
+inline void cquant_store_row8<half>(
     device half* dst, half2 v0, half2 v1, half2 v2, half2 v3)
 {
     *(reinterpret_cast<device uint4*>(dst)) = uint4(
@@ -1104,18 +1104,18 @@ inline void qtip_store_row8<half>(
 }
 
 template <>
-inline void qtip_store_row8<bfloat16_t>(
+inline void cquant_store_row8<bfloat16_t>(
     device bfloat16_t* dst, half2 v0, half2 v1, half2 v2, half2 v3)
 {
     *(reinterpret_cast<device uint4*>(dst)) = uint4(
-        qtip_pack_bf16x2(v0),
-        qtip_pack_bf16x2(v1),
-        qtip_pack_bf16x2(v2),
-        qtip_pack_bf16x2(v3));
+        cquant_pack_bf16x2(v0),
+        cquant_pack_bf16x2(v1),
+        cquant_pack_bf16x2(v2),
+        cquant_pack_bf16x2(v3));
 }
 
 template <>
-inline void qtip_store_row8<float>(
+inline void cquant_store_row8<float>(
     device float* dst, half2 v0, half2 v1, half2 v2, half2 v3)
 {
     device float4* dst4 = reinterpret_cast<device float4*>(dst);
@@ -1128,7 +1128,7 @@ inline void qtip_store_row8<float>(
 // + 2 x 128-bit stores per 16-element row (bf16/fp16)
 // -----------------------------------------------------------------------------
 template <typename T_OUT>
-inline void qtip175_store_row_hyb(
+inline void cquant175_store_row_hyb(
     uint32_t w0,
     uint32_t w1,
     const threadgroup half2* tg_p1,
@@ -1139,17 +1139,17 @@ inline void qtip175_store_row_hyb(
     half2 v1 = tg_p1[extract_bits(w0, 7, 13)];
     half2 v2 = p2[extract_bits(w0, 3, 14)];
     half2 v3 = tg_p1[w0 & 0x1FFFu];
-    qtip_store_row8<T_OUT>(dst, v0, v1, v2, v3);
+    cquant_store_row8<T_OUT>(dst, v0, v1, v2, v3);
 
     half2 v4 = p2[extract_bits(w1, 10, 14)];
     half2 v5 = tg_p1[extract_bits(w1, 7, 13)];
     half2 v6 = p2[extract_bits(w1, 3, 14)];
     half2 v7 = tg_p1[w1 & 0x1FFFu];
-    qtip_store_row8<T_OUT>(dst + 8, v4, v5, v6, v7);
+    cquant_store_row8<T_OUT>(dst + 8, v4, v5, v6, v7);
 }
 
 template <typename T_OUT>
-inline void qtip175_store_8rows_hyb(
+inline void cquant175_store_8rows_hyb(
     uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
     uint32_t u4, uint32_t u5, uint32_t u6,
     thread uint32_t& s,
@@ -1164,55 +1164,55 @@ inline void qtip175_store_8rows_hyb(
     // Row 0: h=0, h=1
     w0 = ((s  & 0xFFFu) << 14) | (u0 >> 18);
     w1 = ((w0 & 0xFFFu) << 14) | extract_bits(u0, 4, 14);
-    qtip175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
+    cquant175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
 
     // Row 1: h=2, h=3
     d += row_stride;
     w0 = ((w1 & 0xFFFu) << 14) | (((u0 & 0xFu) << 10) | (u1 >> 22));
     w1 = ((w0 & 0xFFFu) << 14) | extract_bits(u1, 8, 14);
-    qtip175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
+    cquant175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
 
     // Row 2: h=4, h=5
     d += row_stride;
     w0 = ((w1 & 0xFFFu) << 14) | (((u1 & 0xFFu) << 6) | (u2 >> 26));
     w1 = ((w0 & 0xFFFu) << 14) | extract_bits(u2, 12, 14);
-    qtip175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
+    cquant175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
 
     // Row 3: h=6, h=7
     d += row_stride;
     w0 = ((w1 & 0xFFFu) << 14) | (((u2 & 0xFFFu) << 2) | (u3 >> 30));
     w1 = ((w0 & 0xFFFu) << 14) | extract_bits(u3, 16, 14);
-    qtip175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
+    cquant175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
 
     // Row 4: h=8, h=9
     d += row_stride;
     w0 = ((w1 & 0xFFFu) << 14) | extract_bits(u3, 2, 14);
     w1 = ((w0 & 0xFFFu) << 14) | (((u3 & 0x3u) << 12) | (u4 >> 20));
-    qtip175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
+    cquant175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
 
     // Row 5: h=10, h=11
     d += row_stride;
     w0 = ((w1 & 0xFFFu) << 14) | extract_bits(u4, 6, 14);
     w1 = ((w0 & 0xFFFu) << 14) | (((u4 & 0x3Fu) << 8) | (u5 >> 24));
-    qtip175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
+    cquant175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
 
     // Row 6: h=12, h=13
     d += row_stride;
     w0 = ((w1 & 0xFFFu) << 14) | extract_bits(u5, 10, 14);
     w1 = ((w0 & 0xFFFu) << 14) | (((u5 & 0x3FFu) << 4) | (u6 >> 28));
-    qtip175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
+    cquant175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
 
     // Row 7: h=14, h=15
     d += row_stride;
     w0 = ((w1 & 0xFFFu) << 14) | extract_bits(u6, 14, 14);
     w1 = ((w0 & 0xFFFu) << 14) | (u6 & 0x3FFFu);
-    qtip175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
+    cquant175_store_row_hyb<T_OUT>(w0, w1, tg_p1, p2, d);
 
     s = w1;
 }
 
 template <typename T_OUT>
-inline void qtip175_store_halfrow(
+inline void cquant175_store_halfrow(
     uint32_t w26,
     const device half* lut,
     device T_OUT* dst)
@@ -1221,11 +1221,11 @@ inline void qtip175_store_halfrow(
     half2 v1 = half2(lut[extract_bits(w26,  8, 12)], lut[extract_bits(w26,  7, 12)]);
     half2 v2 = half2(lut[extract_bits(w26,  5, 12)], lut[extract_bits(w26,  3, 12)]);
     half2 v3 = half2(lut[extract_bits(w26,  1, 12)], lut[w26 & 0xFFFu]);
-    qtip_store_row8<T_OUT>(dst, v0, v1, v2, v3);
+    cquant_store_row8<T_OUT>(dst, v0, v1, v2, v3);
 }
 
 template <typename T_OUT>
-inline void qtip175_store_8rows(
+inline void cquant175_store_8rows(
     uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3,
     uint32_t u4, uint32_t u5, uint32_t u6,
     thread uint32_t& s,
@@ -1238,57 +1238,57 @@ inline void qtip175_store_8rows(
 
     d = dst_base;
     w26 = ((s & 0xFFFu) << 14) | (u0 >> 18);
-    qtip175_store_halfrow<T_OUT>(w26, lut, d);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u0, 4, 14);
-    qtip175_store_halfrow<T_OUT>(w26, lut, d + 8);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d + 8);
 
     d += row_stride;
     w26 = ((w26 & 0xFFFu) << 14) | (((u0 & 0xFu) << 10) | (u1 >> 22));
-    qtip175_store_halfrow<T_OUT>(w26, lut, d);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u1, 8, 14);
-    qtip175_store_halfrow<T_OUT>(w26, lut, d + 8);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d + 8);
 
     d += row_stride;
     w26 = ((w26 & 0xFFFu) << 14) | (((u1 & 0xFFu) << 6) | (u2 >> 26));
-    qtip175_store_halfrow<T_OUT>(w26, lut, d);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u2, 12, 14);
-    qtip175_store_halfrow<T_OUT>(w26, lut, d + 8);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d + 8);
 
     d += row_stride;
     w26 = ((w26 & 0xFFFu) << 14) | (((u2 & 0xFFFu) << 2) | (u3 >> 30));
-    qtip175_store_halfrow<T_OUT>(w26, lut, d);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d);
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u3, 16, 14);
-    qtip175_store_halfrow<T_OUT>(w26, lut, d + 8);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d + 8);
 
     d += row_stride;
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u3, 2, 14);
-    qtip175_store_halfrow<T_OUT>(w26, lut, d);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d);
     w26 = ((w26 & 0xFFFu) << 14) | (((u3 & 0x3u) << 12) | (u4 >> 20));
-    qtip175_store_halfrow<T_OUT>(w26, lut, d + 8);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d + 8);
 
     d += row_stride;
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u4, 6, 14);
-    qtip175_store_halfrow<T_OUT>(w26, lut, d);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d);
     w26 = ((w26 & 0xFFFu) << 14) | (((u4 & 0x3Fu) << 8) | (u5 >> 24));
-    qtip175_store_halfrow<T_OUT>(w26, lut, d + 8);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d + 8);
 
     d += row_stride;
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u5, 10, 14);
-    qtip175_store_halfrow<T_OUT>(w26, lut, d);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d);
     w26 = ((w26 & 0xFFFu) << 14) | (((u5 & 0x3FFu) << 4) | (u6 >> 28));
-    qtip175_store_halfrow<T_OUT>(w26, lut, d + 8);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d + 8);
 
     d += row_stride;
     w26 = ((w26 & 0xFFFu) << 14) | extract_bits(u6, 14, 14);
-    qtip175_store_halfrow<T_OUT>(w26, lut, d);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d);
     w26 = ((w26 & 0xFFFu) << 14) | (u6 & 0x3FFFu);
-    qtip175_store_halfrow<T_OUT>(w26, lut, d + 8);
+    cquant175_store_halfrow<T_OUT>(w26, lut, d + 8);
 
     s = w26;
 }
 
 template <typename T_OUT>
-inline void qtip200_store_halfrow(
+inline void cquant200_store_halfrow(
     uint32_t w28,
     const device half* lut,
     device T_OUT* dst)
@@ -1297,20 +1297,20 @@ inline void qtip200_store_halfrow(
     half2 v1 = half2(lut[extract_bits(w28, 10, 12)], lut[extract_bits(w28,  8, 12)]);
     half2 v2 = half2(lut[extract_bits(w28,  6, 12)], lut[extract_bits(w28,  4, 12)]);
     half2 v3 = half2(lut[extract_bits(w28,  2, 12)], lut[w28 & 0xFFFu]);
-    qtip_store_row8<T_OUT>(dst, v0, v1, v2, v3);
+    cquant_store_row8<T_OUT>(dst, v0, v1, v2, v3);
 }
 
 template <typename T_OUT>
-inline void qtip200_store_row(
+inline void cquant200_store_row(
     uint32_t u,
     thread uint32_t& s,
     const device half* lut,
     device T_OUT* dst)
 {
     uint32_t w28 = ((s & 0xFFFu) << 16) | (u >> 16);
-    qtip200_store_halfrow<T_OUT>(w28, lut, dst);
+    cquant200_store_halfrow<T_OUT>(w28, lut, dst);
     w28 = ((w28 & 0xFFFu) << 16) | (u & 0xFFFFu);
-    qtip200_store_halfrow<T_OUT>(w28, lut, dst + 8);
+    cquant200_store_halfrow<T_OUT>(w28, lut, dst + 8);
     s = w28;
 }
 """
@@ -1341,34 +1341,34 @@ def _build_v1_raw_kernel(bpw_int: int, num_sg: int, use_tg_lut: bool, math_mode:
     if bpw_int == 175:
         tile_decode = f"""
         const device uint32_t* w32 = reinterpret_cast<const device uint32_t*>(w_raw) + seq_id * 14u;
-        uint32_t u13 = qtip_bswap32(w32[13]);
+        uint32_t u13 = cquant_bswap32(w32[13]);
         uint32_t s = u13 & 0xFFFu;
-        uint32_t u0  = qtip_bswap32(w32[0]);
-        uint32_t u1  = qtip_bswap32(w32[1]);
-        uint32_t u2  = qtip_bswap32(w32[2]);
-        uint32_t u3  = qtip_bswap32(w32[3]);
-        uint32_t u4  = qtip_bswap32(w32[4]);
-        uint32_t u5  = qtip_bswap32(w32[5]);
-        uint32_t u6  = qtip_bswap32(w32[6]);
-        qtip175_8rows_{lut_suffix}(u0, u1, u2, u3, u4, u5, u6, s, {lut_arg}, x, &acc[0]);
-        uint32_t u7  = qtip_bswap32(w32[7]);
-        uint32_t u8  = qtip_bswap32(w32[8]);
-        uint32_t u9  = qtip_bswap32(w32[9]);
-        uint32_t u10 = qtip_bswap32(w32[10]);
-        uint32_t u11 = qtip_bswap32(w32[11]);
-        uint32_t u12 = qtip_bswap32(w32[12]);
-        qtip175_8rows_{lut_suffix}(u7, u8, u9, u10, u11, u12, u13, s, {lut_arg}, x, &acc[8]);
+        uint32_t u0  = cquant_bswap32(w32[0]);
+        uint32_t u1  = cquant_bswap32(w32[1]);
+        uint32_t u2  = cquant_bswap32(w32[2]);
+        uint32_t u3  = cquant_bswap32(w32[3]);
+        uint32_t u4  = cquant_bswap32(w32[4]);
+        uint32_t u5  = cquant_bswap32(w32[5]);
+        uint32_t u6  = cquant_bswap32(w32[6]);
+        cquant175_8rows_{lut_suffix}(u0, u1, u2, u3, u4, u5, u6, s, {lut_arg}, x, &acc[0]);
+        uint32_t u7  = cquant_bswap32(w32[7]);
+        uint32_t u8  = cquant_bswap32(w32[8]);
+        uint32_t u9  = cquant_bswap32(w32[9]);
+        uint32_t u10 = cquant_bswap32(w32[10]);
+        uint32_t u11 = cquant_bswap32(w32[11]);
+        uint32_t u12 = cquant_bswap32(w32[12]);
+        cquant175_8rows_{lut_suffix}(u7, u8, u9, u10, u11, u12, u13, s, {lut_arg}, x, &acc[8]);
 """
     else:
         tile_decode = f"""
         const device uint32_t* w32 = reinterpret_cast<const device uint32_t*>(w_raw) + seq_id * 16u;
-        uint32_t u15 = qtip_bswap32(w32[15]);
+        uint32_t u15 = cquant_bswap32(w32[15]);
         uint32_t s = u15 & 0xFFFu;
         MLX_MTL_PRAGMA_UNROLL
         for (uint r = 0u; r < 15u; ++r) {{
-            acc[r] = qtip200_row_{lut_suffix}(qtip_bswap32(w32[r]), s, {lut_arg}, x, acc[r]);
+            acc[r] = cquant200_row_{lut_suffix}(cquant_bswap32(w32[r]), s, {lut_arg}, x, acc[r]);
         }}
-        acc[15] = qtip200_row_{lut_suffix}(u15, s, {lut_arg}, x, acc[15]);
+        acc[15] = cquant200_row_{lut_suffix}(u15, s, {lut_arg}, x, acc[15]);
 """
 
     if num_sg == 1:
@@ -1439,17 +1439,17 @@ def _build_v1_raw_kernel(bpw_int: int, num_sg: int, use_tg_lut: bool, math_mode:
 {epilogue}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_gemv_v1_raw_b{bpw_int}_sg{num_sg}_tg{int(use_tg_lut)}_{math_mode}",
+        name=f"cquant_gemv_v1_raw_b{bpw_int}_sg{num_sg}_tg{int(use_tg_lut)}_{math_mode}",
         input_names=["x_rot", "w_raw", "lut", "row_alpha"],
         output_names=["out"],
         source=source,
-        header=_QTIP_GEMV_HEADER,
+        header=_Coastline_GEMV_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
 
 
-def qtip_gemv_v1_raw(
+def cquant_gemv_v1_raw(
     x_rot: mx.array,
     w_raw: mx.array,
     lut: mx.array,
@@ -1463,12 +1463,12 @@ def qtip_gemv_v1_raw(
     out_dtype: Optional[mx.Dtype] = None,
     math_mode: str = "fast",
 ) -> mx.array:
-    """Variant V1: Raw disk-layout uint8 QTIP GEMV (`[m*n//256, 56/64]`), works for any n % 16 == 0."""
+    """Variant V1: Raw disk-layout uint8 Coastline GEMV (`[m*n//256, 56/64]`), works for any n % 16 == 0."""
     bpw_int = _normalize_bpw(bpw)
-    assert m % 16 == 0 and n % 16 == 0, f"QTIP tile16x16 requires m%16==0, n%16==0, got ({m}, {n})"
+    assert m % 16 == 0 and n % 16 == 0, f"Coastline tile16x16 requires m%16==0, n%16==0, got ({m}, {n})"
     orig_shape = x_rot.shape
     x_2d = x_rot.reshape(-1, n)
-    assert x_2d.shape[0] == 1, f"qtip_gemv_v1_raw expects B==1, got B={x_2d.shape[0]}"
+    assert x_2d.shape[0] == 1, f"cquant_gemv_v1_raw expects B==1, got B={x_2d.shape[0]}"
     assert w_raw.dtype == mx.uint8, f"Expected uint8 raw weights, got {w_raw.dtype}"
     bpb = 56 if bpw_int == 175 else 64
     assert w_raw.shape == ((m * n) // 256, bpb), f"Expected raw shape {((m * n) // 256, bpb)}, got {w_raw.shape}"
@@ -1510,7 +1510,7 @@ def _build_split_k_reduce_kernel(math_mode: str):
     out[row] = T_OUT(total * float(row_alpha[row]));
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_split_k_reduce_alpha_{math_mode}",
+        name=f"cquant_split_k_reduce_alpha_{math_mode}",
         input_names=["partial", "row_alpha"],
         output_names=["out"],
         source=source,
@@ -1553,14 +1553,14 @@ def _gen_soa_tile_decode(bpw_int: int, is_vec: bool, lut_suffix: str, lut_arg: s
             uint32_t u4  = {w_var}[base +  4u * 32u];
             uint32_t u5  = {w_var}[base +  5u * 32u];
             uint32_t u6  = {w_var}[base +  6u * 32u];
-            qtip175_8rows_{lut_suffix}(u0, u1, u2, u3, u4, u5, u6, s, {lut_arg}, x, &{acc_var}[0]);
+            cquant175_8rows_{lut_suffix}(u0, u1, u2, u3, u4, u5, u6, s, {lut_arg}, x, &{acc_var}[0]);
             uint32_t u7  = {w_var}[base +  7u * 32u];
             uint32_t u8  = {w_var}[base +  8u * 32u];
             uint32_t u9  = {w_var}[base +  9u * 32u];
             uint32_t u10 = {w_var}[base + 10u * 32u];
             uint32_t u11 = {w_var}[base + 11u * 32u];
             uint32_t u12 = {w_var}[base + 12u * 32u];
-            qtip175_8rows_{lut_suffix}(u7, u8, u9, u10, u11, u12, u13, s, {lut_arg}, x, &{acc_var}[8]);
+            cquant175_8rows_{lut_suffix}(u7, u8, u9, u10, u11, u12, u13, s, {lut_arg}, x, &{acc_var}[8]);
 """
     if bpw_int == 175 and is_vec:
         return f"""
@@ -1572,10 +1572,10 @@ def _gen_soa_tile_decode(bpw_int: int, is_vec: bool, lut_suffix: str, lut_arg: s
             uint2 p1 = w2[base2 + 1u * 32u];
             uint2 p2 = w2[base2 + 2u * 32u];
             uint2 p3 = w2[base2 + 3u * 32u];
-            qtip175_8rows_{lut_suffix}(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, s, {lut_arg}, x, &{acc_var}[0]);
+            cquant175_8rows_{lut_suffix}(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, s, {lut_arg}, x, &{acc_var}[0]);
             uint2 p4 = w2[base2 + 4u * 32u];
             uint2 p5 = w2[base2 + 5u * 32u];
-            qtip175_8rows_{lut_suffix}(p3.y, p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, s, {lut_arg}, x, &{acc_var}[8]);
+            cquant175_8rows_{lut_suffix}(p3.y, p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, s, {lut_arg}, x, &{acc_var}[8]);
 """
     if bpw_int == 200 and not is_vec:
         return f"""
@@ -1584,9 +1584,9 @@ def _gen_soa_tile_decode(bpw_int: int, is_vec: bool, lut_suffix: str, lut_arg: s
             uint32_t s = u15 & 0xFFFu;
             MLX_MTL_PRAGMA_UNROLL
             for (uint r = 0u; r < 15u; ++r) {{
-                {acc_var}[r] = qtip200_row_{lut_suffix}({w_var}[base + r * 32u], s, {lut_arg}, x, {acc_var}[r]);
+                {acc_var}[r] = cquant200_row_{lut_suffix}({w_var}[base + r * 32u], s, {lut_arg}, x, {acc_var}[r]);
             }}
-            {acc_var}[15] = qtip200_row_{lut_suffix}(u15, s, {lut_arg}, x, {acc_var}[15]);
+            {acc_var}[15] = cquant200_row_{lut_suffix}(u15, s, {lut_arg}, x, {acc_var}[15]);
 """
     # bpw_int == 200 and is_vec (uint4 loads)
     return f"""
@@ -1595,24 +1595,24 @@ def _gen_soa_tile_decode(bpw_int: int, is_vec: bool, lut_suffix: str, lut_arg: s
             uint4 q3 = w4[base4 + 3u * 32u];
             uint32_t s = q3.w & 0xFFFu;
             uint4 q0 = w4[base4 + 0u * 32u];
-            {acc_var}[ 0] = qtip200_row_{lut_suffix}(q0.x, s, {lut_arg}, x, {acc_var}[ 0]);
-            {acc_var}[ 1] = qtip200_row_{lut_suffix}(q0.y, s, {lut_arg}, x, {acc_var}[ 1]);
-            {acc_var}[ 2] = qtip200_row_{lut_suffix}(q0.z, s, {lut_arg}, x, {acc_var}[ 2]);
-            {acc_var}[ 3] = qtip200_row_{lut_suffix}(q0.w, s, {lut_arg}, x, {acc_var}[ 3]);
+            {acc_var}[ 0] = cquant200_row_{lut_suffix}(q0.x, s, {lut_arg}, x, {acc_var}[ 0]);
+            {acc_var}[ 1] = cquant200_row_{lut_suffix}(q0.y, s, {lut_arg}, x, {acc_var}[ 1]);
+            {acc_var}[ 2] = cquant200_row_{lut_suffix}(q0.z, s, {lut_arg}, x, {acc_var}[ 2]);
+            {acc_var}[ 3] = cquant200_row_{lut_suffix}(q0.w, s, {lut_arg}, x, {acc_var}[ 3]);
             uint4 q1 = w4[base4 + 1u * 32u];
-            {acc_var}[ 4] = qtip200_row_{lut_suffix}(q1.x, s, {lut_arg}, x, {acc_var}[ 4]);
-            {acc_var}[ 5] = qtip200_row_{lut_suffix}(q1.y, s, {lut_arg}, x, {acc_var}[ 5]);
-            {acc_var}[ 6] = qtip200_row_{lut_suffix}(q1.z, s, {lut_arg}, x, {acc_var}[ 6]);
-            {acc_var}[ 7] = qtip200_row_{lut_suffix}(q1.w, s, {lut_arg}, x, {acc_var}[ 7]);
+            {acc_var}[ 4] = cquant200_row_{lut_suffix}(q1.x, s, {lut_arg}, x, {acc_var}[ 4]);
+            {acc_var}[ 5] = cquant200_row_{lut_suffix}(q1.y, s, {lut_arg}, x, {acc_var}[ 5]);
+            {acc_var}[ 6] = cquant200_row_{lut_suffix}(q1.z, s, {lut_arg}, x, {acc_var}[ 6]);
+            {acc_var}[ 7] = cquant200_row_{lut_suffix}(q1.w, s, {lut_arg}, x, {acc_var}[ 7]);
             uint4 q2 = w4[base4 + 2u * 32u];
-            {acc_var}[ 8] = qtip200_row_{lut_suffix}(q2.x, s, {lut_arg}, x, {acc_var}[ 8]);
-            {acc_var}[ 9] = qtip200_row_{lut_suffix}(q2.y, s, {lut_arg}, x, {acc_var}[ 9]);
-            {acc_var}[10] = qtip200_row_{lut_suffix}(q2.z, s, {lut_arg}, x, {acc_var}[10]);
-            {acc_var}[11] = qtip200_row_{lut_suffix}(q2.w, s, {lut_arg}, x, {acc_var}[11]);
-            {acc_var}[12] = qtip200_row_{lut_suffix}(q3.x, s, {lut_arg}, x, {acc_var}[12]);
-            {acc_var}[13] = qtip200_row_{lut_suffix}(q3.y, s, {lut_arg}, x, {acc_var}[13]);
-            {acc_var}[14] = qtip200_row_{lut_suffix}(q3.z, s, {lut_arg}, x, {acc_var}[14]);
-            {acc_var}[15] = qtip200_row_{lut_suffix}(q3.w, s, {lut_arg}, x, {acc_var}[15]);
+            {acc_var}[ 8] = cquant200_row_{lut_suffix}(q2.x, s, {lut_arg}, x, {acc_var}[ 8]);
+            {acc_var}[ 9] = cquant200_row_{lut_suffix}(q2.y, s, {lut_arg}, x, {acc_var}[ 9]);
+            {acc_var}[10] = cquant200_row_{lut_suffix}(q2.z, s, {lut_arg}, x, {acc_var}[10]);
+            {acc_var}[11] = cquant200_row_{lut_suffix}(q2.w, s, {lut_arg}, x, {acc_var}[11]);
+            {acc_var}[12] = cquant200_row_{lut_suffix}(q3.x, s, {lut_arg}, x, {acc_var}[12]);
+            {acc_var}[13] = cquant200_row_{lut_suffix}(q3.y, s, {lut_arg}, x, {acc_var}[13]);
+            {acc_var}[14] = cquant200_row_{lut_suffix}(q3.z, s, {lut_arg}, x, {acc_var}[14]);
+            {acc_var}[15] = cquant200_row_{lut_suffix}(q3.w, s, {lut_arg}, x, {acc_var}[15]);
 """
 
 
@@ -1781,17 +1781,17 @@ def _build_soa_gemv_kernel(
 """
     v_tag = "v4vec" if is_vec else ("v2tg" if use_tg_lut else "v3l1")
     return mx.fast.metal_kernel(
-        name=f"qtip_gemv_{v_tag}_b{bpw_int}_sg{num_sg}_mt{m_tiles_per_tg}_tg{int(use_tg_lut)}_sk{int(is_split_k)}_{math_mode}",
+        name=f"cquant_gemv_{v_tag}_b{bpw_int}_sg{num_sg}_mt{m_tiles_per_tg}_tg{int(use_tg_lut)}_sk{int(is_split_k)}_{math_mode}",
         input_names=input_names,
         output_names=["out"],
         source=source,
-        header=_QTIP_GEMV_HEADER,
+        header=_Coastline_GEMV_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
 
 
-def _qtip_gemv_soa_dispatch(
+def _cquant_gemv_soa_dispatch(
     x_rot: mx.array,
     w_soa: mx.array,
     lut: mx.array,
@@ -1868,7 +1868,7 @@ def _qtip_gemv_soa_dispatch(
     return out.reshape(*orig_shape[:-1], m)
 
 
-def qtip_gemv_v2_soa_tg(
+def cquant_gemv_v2_soa_tg(
     x_rot: mx.array,
     w_soa: mx.array,
     lut: mx.array,
@@ -1885,7 +1885,7 @@ def qtip_gemv_v2_soa_tg(
     math_mode: str = "fast",
 ) -> mx.array:
     """Variant V2: Coalesced SoA uint32 GEMV with cooperative 8 KB threadgroup `tg_lut[4096]`."""
-    return _qtip_gemv_soa_dispatch(
+    return _cquant_gemv_soa_dispatch(
         x_rot, w_soa, lut, row_alpha, m, n, bpw,
         group_size=group_size,
         num_sg=num_sg,
@@ -1898,7 +1898,7 @@ def qtip_gemv_v2_soa_tg(
     )
 
 
-def qtip_gemv_v3_soa_l1(
+def cquant_gemv_v3_soa_l1(
     x_rot: mx.array,
     w_soa: mx.array,
     lut: mx.array,
@@ -1915,7 +1915,7 @@ def qtip_gemv_v3_soa_l1(
     math_mode: str = "fast",
 ) -> mx.array:
     """Variant V3: Coalesced SoA uint32 GEMV reading 8 KB LUT directly from L1/constant cache."""
-    return _qtip_gemv_soa_dispatch(
+    return _cquant_gemv_soa_dispatch(
         x_rot, w_soa, lut, row_alpha, m, n, bpw,
         group_size=group_size,
         num_sg=num_sg,
@@ -1928,7 +1928,7 @@ def qtip_gemv_v3_soa_l1(
     )
 
 
-def qtip_gemv_v4_vec(
+def cquant_gemv_v4_vec(
     x_rot: mx.array,
     w_vec: mx.array,
     lut: mx.array,
@@ -1946,7 +1946,7 @@ def qtip_gemv_v4_vec(
     math_mode: str = "fast",
 ) -> mx.array:
     """Variant V4: Wide coalesced `uint2` (1.75 bpw) / `uint4` (2.00 bpw) GEMV + Split-K."""
-    return _qtip_gemv_soa_dispatch(
+    return _cquant_gemv_soa_dispatch(
         x_rot, w_vec, lut, row_alpha, m, n, bpw,
         group_size=group_size,
         num_sg=num_sg,
@@ -1960,7 +1960,7 @@ def qtip_gemv_v4_vec(
 
 
 # ==============================================================================
-# 4. Fused Dual-GEMV (`qtip_dual_gemv_175`) for `gate_proj + up_proj` etc.
+# 4. Fused Dual-GEMV (`cquant_dual_gemv_175`) for `gate_proj + up_proj` etc.
 # ==============================================================================
 
 @functools.lru_cache(maxsize=None)
@@ -2230,17 +2230,17 @@ def _build_dual_gemv_175_kernel(
         raise ValueError(f"Unsupported dual GEMV mode={mode!r}; expected 'grid_y' or 'shared_x'")
 
     return mx.fast.metal_kernel(
-        name=f"qtip_dual_gemv_175_{mode}_u2{int(is_u2)}_sg{num_sg}_mt{m_tiles_per_tg}_tg{int(use_tg_lut)}_{math_mode}",
+        name=f"cquant_dual_gemv_175_{mode}_u2{int(is_u2)}_sg{num_sg}_mt{m_tiles_per_tg}_tg{int(use_tg_lut)}_{math_mode}",
         input_names=["x_rot", "w_a", "lut_a", "alpha_a", "w_b", "lut_b", "alpha_b"],
         output_names=["out_a", "out_b"],
         source=source,
-        header=_QTIP_GEMV_HEADER,
+        header=_Coastline_GEMV_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
 
 
-def qtip_dual_gemv_175(
+def cquant_dual_gemv_175(
     x_rot: mx.array,
     w_a: mx.array,
     lut_a: mx.array,
@@ -2260,7 +2260,7 @@ def qtip_dual_gemv_175(
     out_dtype: Optional[mx.Dtype] = None,
     math_mode: str = "fast",
 ) -> Tuple[mx.array, mx.array]:
-    """Fused Dual 1.75 bpw QTIP GEMV for paired projections (`gate+up`, `k+v`, `in_proj_a+b`).
+    """Fused Dual 1.75 bpw Coastline GEMV for paired projections (`gate+up`, `k+v`, `in_proj_a+b`).
 
     Args:
         mode:
@@ -2270,12 +2270,12 @@ def qtip_dual_gemv_175(
             within the same threadgroup.
     """
     if group_size != 32 or (n % 512) != 0:
-        y_a = qtip_linear_rot(
+        y_a = cquant_linear_rot(
             x_rot, w_a, lut_a, alpha_a, m=m, n=n, bpw=1.75,
             group_size=group_size, is_u2_or_u4=bool(is_u2 or w_a.ndim == 5),
             out_dtype=out_dtype, math_mode=math_mode,
         )
-        y_b = qtip_linear_rot(
+        y_b = cquant_linear_rot(
             x_rot, w_b, lut_b, alpha_b, m=m, n=n, bpw=1.75,
             group_size=group_size, is_u2_or_u4=bool(is_u2 or w_b.ndim == 5),
             out_dtype=out_dtype, math_mode=math_mode,
@@ -2284,7 +2284,7 @@ def qtip_dual_gemv_175(
 
     orig_shape = x_rot.shape
     x_2d = x_rot.reshape(-1, n)
-    assert x_2d.shape[0] == 1, f"qtip_dual_gemv_175 expects B==1, got B={x_2d.shape[0]}"
+    assert x_2d.shape[0] == 1, f"cquant_dual_gemv_175 expects B==1, got B={x_2d.shape[0]}"
     assert w_a.shape == w_b.shape, f"w_a and w_b shape mismatch: {w_a.shape} vs {w_b.shape}"
     assert alpha_a.dtype == alpha_b.dtype, f"alpha_a/alpha_b dtype mismatch: {alpha_a.dtype} vs {alpha_b.dtype}"
 
@@ -2361,7 +2361,7 @@ def _build_v5_hyb_175_kernel(num_sg: int, mode: str, math_mode: str):
         const uint kt = kg * 32u + lane;
         const device T_IN* xp = x_rot + (size_t)kt * 16u;
         float2 x0, x1, x2, x3, x4, x5, x6, x7;
-        qtip_load_x16<T_IN>(xp, x0, x1, x2, x3, x4, x5, x6, x7);
+        cquant_load_x16<T_IN>(xp, x0, x1, x2, x3, x4, x5, x6, x7);
 
         const size_t base = ((size_t)mt * k_groups + kg) * (14u * 32u) + lane;
         uint32_t u13 = w_soa[base + 13u * 32u];
@@ -2373,7 +2373,7 @@ def _build_v5_hyb_175_kernel(num_sg: int, mode: str, math_mode: str):
         uint32_t u4  = w_soa[base +  4u * 32u];
         uint32_t u5  = w_soa[base +  5u * 32u];
         uint32_t u6  = w_soa[base +  6u * 32u];
-        qtip175_8rows_hyb_scalar(
+        cquant175_8rows_hyb_scalar(
             u0, u1, u2, u3, u4, u5, u6, s, tg_p1, p2,
             x0, x1, x2, x3, x4, x5, x6, x7,
             a0, a1, a2, a3, a4, a5, a6, a7);
@@ -2383,7 +2383,7 @@ def _build_v5_hyb_175_kernel(num_sg: int, mode: str, math_mode: str):
         uint32_t u10 = w_soa[base + 10u * 32u];
         uint32_t u11 = w_soa[base + 11u * 32u];
         uint32_t u12 = w_soa[base + 12u * 32u];
-        qtip175_8rows_hyb_scalar(
+        cquant175_8rows_hyb_scalar(
             u7, u8, u9, u10, u11, u12, u13, s, tg_p1, p2,
             x0, x1, x2, x3, x4, x5, x6, x7,
             a8, a9, a10, a11, a12, a13, a14, a15);
@@ -2472,17 +2472,17 @@ def _build_v5_hyb_175_kernel(num_sg: int, mode: str, math_mode: str):
 """
 
     return mx.fast.metal_kernel(
-        name=f"qtip_gemv_v5_hyb_175_{mode}_sg{num_sg}_{math_mode}",
+        name=f"cquant_gemv_v5_hyb_175_{mode}_sg{num_sg}_{math_mode}",
         input_names=["x_rot", "w_soa", "lut_p1", "lut_p2", "row_alpha"],
         output_names=["out"],
         source=source,
-        header=_QTIP_V5_HYB_HEADER,
+        header=_Coastline_V5_HYB_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
 
 
-def qtip_gemv_v5_hyb_175(
+def cquant_gemv_v5_hyb_175(
     x_rot: mx.array,
     w_soa: mx.array,
     lut_p1: mx.array,
@@ -2514,7 +2514,7 @@ def qtip_gemv_v5_hyb_175(
 
     orig_shape = x_rot.shape
     x_2d = x_rot.reshape(-1, n)
-    assert x_2d.shape[0] == 1, f"qtip_gemv_v5_hyb_175 expects B==1, got B={x_2d.shape[0]}"
+    assert x_2d.shape[0] == 1, f"cquant_gemv_v5_hyb_175 expects B==1, got B={x_2d.shape[0]}"
     assert w_soa.dtype == mx.uint32, f"Expected uint32 4D SoA weights, got {w_soa.dtype}"
 
     m_tiles = m // 16
@@ -2552,7 +2552,7 @@ def _build_dual_v5_hyb_175_kernel(num_sg: int, mode: str, math_mode: str):
         const uint kt = kg * 32u + lane;
         const device T_IN* xp = x_rot + (size_t)kt * 16u;
         float2 x0, x1, x2, x3, x4, x5, x6, x7;
-        qtip_load_x16<T_IN>(xp, x0, x1, x2, x3, x4, x5, x6, x7);
+        cquant_load_x16<T_IN>(xp, x0, x1, x2, x3, x4, x5, x6, x7);
 
         const size_t base = ((size_t)mt * k_groups + kg) * (14u * 32u) + lane;
         uint32_t u13 = w_ptr[base + 13u * 32u];
@@ -2564,7 +2564,7 @@ def _build_dual_v5_hyb_175_kernel(num_sg: int, mode: str, math_mode: str):
         uint32_t u4  = w_ptr[base +  4u * 32u];
         uint32_t u5  = w_ptr[base +  5u * 32u];
         uint32_t u6  = w_ptr[base +  6u * 32u];
-        qtip175_8rows_hyb_scalar(
+        cquant175_8rows_hyb_scalar(
             u0, u1, u2, u3, u4, u5, u6, s, tg_p1, p2,
             x0, x1, x2, x3, x4, x5, x6, x7,
             a0, a1, a2, a3, a4, a5, a6, a7);
@@ -2574,7 +2574,7 @@ def _build_dual_v5_hyb_175_kernel(num_sg: int, mode: str, math_mode: str):
         uint32_t u10 = w_ptr[base + 10u * 32u];
         uint32_t u11 = w_ptr[base + 11u * 32u];
         uint32_t u12 = w_ptr[base + 12u * 32u];
-        qtip175_8rows_hyb_scalar(
+        cquant175_8rows_hyb_scalar(
             u7, u8, u9, u10, u11, u12, u13, s, tg_p1, p2,
             x0, x1, x2, x3, x4, x5, x6, x7,
             a8, a9, a10, a11, a12, a13, a14, a15);
@@ -2674,7 +2674,7 @@ def _build_dual_v5_hyb_175_kernel(num_sg: int, mode: str, math_mode: str):
 """
 
     return mx.fast.metal_kernel(
-        name=f"qtip_dual_gemv_v5_hyb_175_{mode}_sg{num_sg}_{math_mode}",
+        name=f"cquant_dual_gemv_v5_hyb_175_{mode}_sg{num_sg}_{math_mode}",
         input_names=[
             "x_rot",
             "w_a",
@@ -2688,13 +2688,13 @@ def _build_dual_v5_hyb_175_kernel(num_sg: int, mode: str, math_mode: str):
         ],
         output_names=["out_a", "out_b"],
         source=source,
-        header=_QTIP_V5_HYB_HEADER,
+        header=_Coastline_V5_HYB_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
 
 
-def qtip_dual_gemv_v5_hyb_175(
+def cquant_dual_gemv_v5_hyb_175(
     x_rot: mx.array,
     w_a: mx.array,
     lut_p1_a: mx.array,
@@ -2715,7 +2715,7 @@ def qtip_dual_gemv_v5_hyb_175(
     """Single-launch fused dual V5 `HYB-Paired` 1.75 bpw GEMV (`grid_y = 2`).
 
     Cuts 128 Metal kernel launches per token across 27B (`64 gate+up`, `16 k+v`, `48 a+b`)
-    with zero overhead relative to standalone `qtip_gemv_v5_hyb_175`.
+    with zero overhead relative to standalone `cquant_gemv_v5_hyb_175`.
     """
     assert m % 16 == 0 and n % 512 == 0, f"Dual V5 HYB-Paired requires m%16==0 and n%512==0, got ({m}, {n})"
     assert num_sg >= 1, f"Expected num_sg >= 1, got {num_sg}"
@@ -2723,7 +2723,7 @@ def qtip_dual_gemv_v5_hyb_175(
 
     orig_shape = x_rot.shape
     x_2d = x_rot.reshape(-1, n)
-    assert x_2d.shape[0] == 1, f"qtip_dual_gemv_v5_hyb_175 expects B==1, got B={x_2d.shape[0]}"
+    assert x_2d.shape[0] == 1, f"cquant_dual_gemv_v5_hyb_175 expects B==1, got B={x_2d.shape[0]}"
     assert w_a.dtype == mx.uint32 and w_b.dtype == mx.uint32
     assert alpha_a.dtype == alpha_b.dtype, f"alpha_a/alpha_b dtype mismatch: {alpha_a.dtype} vs {alpha_b.dtype}"
 
@@ -2766,46 +2766,46 @@ def _build_v5_hyb_200_kernel(num_sg: int, is_u4: bool, math_mode: str):
         uint4 q3 = w4[base4 + 3u * 32u];
         uint32_t s = q3.w & 0xFFFu;
         uint4 q0 = w4[base4 + 0u * 32u];
-        a0  = qtip200_row_hyb(q0.x, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a0);
-        a1  = qtip200_row_hyb(q0.y, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a1);
-        a2  = qtip200_row_hyb(q0.z, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a2);
-        a3  = qtip200_row_hyb(q0.w, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a3);
+        a0  = cquant200_row_hyb(q0.x, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a0);
+        a1  = cquant200_row_hyb(q0.y, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a1);
+        a2  = cquant200_row_hyb(q0.z, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a2);
+        a3  = cquant200_row_hyb(q0.w, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a3);
         uint4 q1 = w4[base4 + 1u * 32u];
-        a4  = qtip200_row_hyb(q1.x, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a4);
-        a5  = qtip200_row_hyb(q1.y, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a5);
-        a6  = qtip200_row_hyb(q1.z, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a6);
-        a7  = qtip200_row_hyb(q1.w, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a7);
+        a4  = cquant200_row_hyb(q1.x, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a4);
+        a5  = cquant200_row_hyb(q1.y, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a5);
+        a6  = cquant200_row_hyb(q1.z, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a6);
+        a7  = cquant200_row_hyb(q1.w, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a7);
         uint4 q2 = w4[base4 + 2u * 32u];
-        a8  = qtip200_row_hyb(q2.x, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a8);
-        a9  = qtip200_row_hyb(q2.y, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a9);
-        a10 = qtip200_row_hyb(q2.z, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a10);
-        a11 = qtip200_row_hyb(q2.w, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a11);
-        a12 = qtip200_row_hyb(q3.x, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a12);
-        a13 = qtip200_row_hyb(q3.y, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a13);
-        a14 = qtip200_row_hyb(q3.z, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a14);
-        a15 = qtip200_row_hyb(q3.w, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a15);
+        a8  = cquant200_row_hyb(q2.x, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a8);
+        a9  = cquant200_row_hyb(q2.y, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a9);
+        a10 = cquant200_row_hyb(q2.z, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a10);
+        a11 = cquant200_row_hyb(q2.w, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a11);
+        a12 = cquant200_row_hyb(q3.x, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a12);
+        a13 = cquant200_row_hyb(q3.y, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a13);
+        a14 = cquant200_row_hyb(q3.z, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a14);
+        a15 = cquant200_row_hyb(q3.w, s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a15);
 """
     else:
         decode_block = """
         const size_t base = ((size_t)mt * k_groups + kg) * (16u * 32u) + lane;
         uint32_t u15 = w_soa[base + 15u * 32u];
         uint32_t s = u15 & 0xFFFu;
-        a0  = qtip200_row_hyb(w_soa[base +  0u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a0);
-        a1  = qtip200_row_hyb(w_soa[base +  1u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a1);
-        a2  = qtip200_row_hyb(w_soa[base +  2u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a2);
-        a3  = qtip200_row_hyb(w_soa[base +  3u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a3);
-        a4  = qtip200_row_hyb(w_soa[base +  4u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a4);
-        a5  = qtip200_row_hyb(w_soa[base +  5u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a5);
-        a6  = qtip200_row_hyb(w_soa[base +  6u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a6);
-        a7  = qtip200_row_hyb(w_soa[base +  7u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a7);
-        a8  = qtip200_row_hyb(w_soa[base +  8u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a8);
-        a9  = qtip200_row_hyb(w_soa[base +  9u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a9);
-        a10 = qtip200_row_hyb(w_soa[base + 10u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a10);
-        a11 = qtip200_row_hyb(w_soa[base + 11u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a11);
-        a12 = qtip200_row_hyb(w_soa[base + 12u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a12);
-        a13 = qtip200_row_hyb(w_soa[base + 13u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a13);
-        a14 = qtip200_row_hyb(w_soa[base + 14u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a14);
-        a15 = qtip200_row_hyb(u15,                     s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a15);
+        a0  = cquant200_row_hyb(w_soa[base +  0u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a0);
+        a1  = cquant200_row_hyb(w_soa[base +  1u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a1);
+        a2  = cquant200_row_hyb(w_soa[base +  2u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a2);
+        a3  = cquant200_row_hyb(w_soa[base +  3u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a3);
+        a4  = cquant200_row_hyb(w_soa[base +  4u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a4);
+        a5  = cquant200_row_hyb(w_soa[base +  5u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a5);
+        a6  = cquant200_row_hyb(w_soa[base +  6u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a6);
+        a7  = cquant200_row_hyb(w_soa[base +  7u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a7);
+        a8  = cquant200_row_hyb(w_soa[base +  8u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a8);
+        a9  = cquant200_row_hyb(w_soa[base +  9u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a9);
+        a10 = cquant200_row_hyb(w_soa[base + 10u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a10);
+        a11 = cquant200_row_hyb(w_soa[base + 11u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a11);
+        a12 = cquant200_row_hyb(w_soa[base + 12u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a12);
+        a13 = cquant200_row_hyb(w_soa[base + 13u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a13);
+        a14 = cquant200_row_hyb(w_soa[base + 14u * 32u], s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a14);
+        a15 = cquant200_row_hyb(u15,                     s, tg_lut, p2, x0, x1, x2, x3, x4, x5, x6, x7, a15);
 """
 
     source = f"""
@@ -2834,7 +2834,7 @@ def _build_v5_hyb_200_kernel(num_sg: int, is_u4: bool, math_mode: str):
         const uint kt = kg * 32u + lane;
         const device T_IN* xp = x_rot + (size_t)kt * 16u;
         float2 x0, x1, x2, x3, x4, x5, x6, x7;
-        qtip_load_x16<T_IN>(xp, x0, x1, x2, x3, x4, x5, x6, x7);
+        cquant_load_x16<T_IN>(xp, x0, x1, x2, x3, x4, x5, x6, x7);
 {decode_block}
     }}
 {_SCALAR_SIMD_RED}
@@ -2844,17 +2844,17 @@ def _build_v5_hyb_200_kernel(num_sg: int, is_u4: bool, math_mode: str):
     }}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_gemv_v5_hyb_200_u4{int(is_u4)}_sg{num_sg}_{math_mode}",
+        name=f"cquant_gemv_v5_hyb_200_u4{int(is_u4)}_sg{num_sg}_{math_mode}",
         input_names=["x_rot", "w_soa", "lut", "lut_p2", "row_alpha"],
         output_names=["out"],
         source=source,
-        header=_QTIP_V5_HYB_HEADER,
+        header=_Coastline_V5_HYB_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
 
 
-def qtip_gemv_v5_hyb_200(
+def cquant_gemv_v5_hyb_200(
     x_rot: mx.array,
     w_u4_or_soa: mx.array,
     lut: mx.array,
@@ -2879,7 +2879,7 @@ def qtip_gemv_v5_hyb_200(
 
     orig_shape = x_rot.shape
     x_2d = x_rot.reshape(-1, n)
-    assert x_2d.shape[0] == 1, f"qtip_gemv_v5_hyb_200 expects B==1, got B={x_2d.shape[0]}"
+    assert x_2d.shape[0] == 1, f"cquant_gemv_v5_hyb_200 expects B==1, got B={x_2d.shape[0]}"
     assert w_u4_or_soa.dtype == mx.uint32, f"Expected uint32 repacked weights, got {w_u4_or_soa.dtype}"
 
     m_tiles = m // 16
@@ -2909,7 +2909,7 @@ def qtip_gemv_v5_hyb_200(
 
 
 # ==============================================================================
-# 5. Small-Batch Fused GEMM (`qtip_gemm_small_b`) for 2 <= B <= 8
+# 5. Small-Batch Fused GEMM (`cquant_gemm_small_b`) for 2 <= B <= 8
 # ==============================================================================
 
 @functools.lru_cache(maxsize=None)
@@ -2949,7 +2949,7 @@ def _build_small_b_gemm_kernel(
         uint32_t u4  = w_soa[base +  4u * 32u];
         uint32_t u5  = w_soa[base +  5u * 32u];
         uint32_t u6  = w_soa[base +  6u * 32u];
-        qtip175_8rows_batch_{lut_suffix}<T_IN, {b_tile}>(
+        cquant175_8rows_batch_{lut_suffix}<T_IN, {b_tile}>(
             u0, u1, u2, u3, u4, u5, u6, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc);
         uint32_t u7  = w_soa[base +  7u * 32u];
         uint32_t u8  = w_soa[base +  8u * 32u];
@@ -2957,7 +2957,7 @@ def _build_small_b_gemm_kernel(
         uint32_t u10 = w_soa[base + 10u * 32u];
         uint32_t u11 = w_soa[base + 11u * 32u];
         uint32_t u12 = w_soa[base + 12u * 32u];
-        qtip175_8rows_batch_{lut_suffix}<T_IN, {b_tile}>(
+        cquant175_8rows_batch_{lut_suffix}<T_IN, {b_tile}>(
             u7, u8, u9, u10, u11, u12, u13, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc + 8);
 """
     elif bpw_int == 175 and is_vec:
@@ -2970,11 +2970,11 @@ def _build_small_b_gemm_kernel(
         uint2 p1 = w2[base2 + 1u * 32u];
         uint2 p2 = w2[base2 + 2u * 32u];
         uint2 p3 = w2[base2 + 3u * 32u];
-        qtip175_8rows_batch_{lut_suffix}<T_IN, {b_tile}>(
+        cquant175_8rows_batch_{lut_suffix}<T_IN, {b_tile}>(
             p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc);
         uint2 p4 = w2[base2 + 4u * 32u];
         uint2 p5 = w2[base2 + 5u * 32u];
-        qtip175_8rows_batch_{lut_suffix}<T_IN, {b_tile}>(
+        cquant175_8rows_batch_{lut_suffix}<T_IN, {b_tile}>(
             p3.y, p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc + 8);
 """
     elif bpw_int == 200 and not is_vec:
@@ -2984,10 +2984,10 @@ def _build_small_b_gemm_kernel(
         uint32_t s = u15 & 0xFFFu;
         MLX_MTL_PRAGMA_UNROLL
         for (uint r = 0u; r < 15u; ++r) {{
-            qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(
+            cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(
                 w_soa[base + r * 32u], s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, r);
         }}
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(
             u15, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 15u);
 """
     else:
@@ -2997,24 +2997,24 @@ def _build_small_b_gemm_kernel(
         uint4 q3 = w4[base4 + 3u * 32u];
         uint32_t s = q3.w & 0xFFFu;
         uint4 q0 = w4[base4 + 0u * 32u];
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q0.x, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  0u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q0.y, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  1u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q0.z, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  2u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q0.w, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  3u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q0.x, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  0u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q0.y, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  1u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q0.z, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  2u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q0.w, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  3u);
         uint4 q1 = w4[base4 + 1u * 32u];
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q1.x, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  4u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q1.y, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  5u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q1.z, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  6u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q1.w, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  7u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q1.x, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  4u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q1.y, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  5u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q1.z, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  6u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q1.w, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  7u);
         uint4 q2 = w4[base4 + 2u * 32u];
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q2.x, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  8u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q2.y, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  9u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q2.z, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 10u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q2.w, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 11u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q3.x, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 12u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q3.y, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 13u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q3.z, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 14u);
-        qtip200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q3.w, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 15u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q2.x, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  8u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q2.y, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc,  9u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q2.z, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 10u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q2.w, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 11u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q3.x, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 12u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q3.y, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 13u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q3.z, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 14u);
+        cquant200_row_batch_{lut_suffix}<T_IN, {b_tile}>(q3.w, s, {lut_arg}, x_rot, B_dim, N_dim, b0, col_base, acc, 15u);
 """
 
     if num_sg == 1:
@@ -3097,11 +3097,11 @@ def _build_small_b_gemm_kernel(
 {epilogue}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_gemm_smallb_b{bpw_int}_bt{b_tile}_sg{num_sg}_vec{int(is_vec)}_tg{int(use_tg_lut)}_{math_mode}",
+        name=f"cquant_gemm_smallb_b{bpw_int}_bt{b_tile}_sg{num_sg}_vec{int(is_vec)}_tg{int(use_tg_lut)}_{math_mode}",
         input_names=["x_rot", "w_soa", "lut", "row_alpha"],
         output_names=["out"],
         source=source,
-        header=_QTIP_SMALLB_HEADER,
+        header=_Coastline_SMALLB_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
@@ -3130,7 +3130,7 @@ def _build_small_b_v5_hyb_175_kernel(
         uint32_t u4  = w_soa[base +  4u * 32u];
         uint32_t u5  = w_soa[base +  5u * 32u];
         uint32_t u6  = w_soa[base +  6u * 32u];
-        qtip175_8rows_batch_hyb<T_IN, {b_tile}>(
+        cquant175_8rows_batch_hyb<T_IN, {b_tile}>(
             u0, u1, u2, u3, u4, u5, u6, s, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, 0u);
         uint32_t u7  = w_soa[base +  7u * 32u];
         uint32_t u8  = w_soa[base +  8u * 32u];
@@ -3138,7 +3138,7 @@ def _build_small_b_v5_hyb_175_kernel(
         uint32_t u10 = w_soa[base + 10u * 32u];
         uint32_t u11 = w_soa[base + 11u * 32u];
         uint32_t u12 = w_soa[base + 12u * 32u];
-        qtip175_8rows_batch_hyb<T_IN, {b_tile}>(
+        cquant175_8rows_batch_hyb<T_IN, {b_tile}>(
             u7, u8, u9, u10, u11, u12, u13, s, tg_p1, p2, x_rot, B_dim, N_dim, b0, col_base, acc, 8u);
 """
 
@@ -3286,17 +3286,17 @@ def _build_small_b_v5_hyb_175_kernel(
 {epilogue}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_gemm_smallb_v5_hyb_175_{mode}_bt{b_tile}_sg{num_sg}_{math_mode}",
+        name=f"cquant_gemm_smallb_v5_hyb_175_{mode}_bt{b_tile}_sg{num_sg}_{math_mode}",
         input_names=["x_rot", "w_soa", "lut_p1", "lut_p2", "row_alpha"],
         output_names=["out"],
         source=source,
-        header=_QTIP_V5_HYB_HEADER,
+        header=_Coastline_V5_HYB_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
 
 
-_QTIP_QTILE_SMALLB_HEADER = r"""
+_Coastline_QTILE_SMALLB_HEADER = r"""
 #include <metal_stdlib>
 using namespace metal;
 
@@ -3447,11 +3447,11 @@ def _build_small_b_qtile_v5_175_kernel(
     }}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_smallb_qtile_v5_175_b{B}_tg{int(use_tg_p1)}_mt{num_mt_per_tg}_rep{mt_rep}_{math_mode}",
+        name=f"cquant_smallb_qtile_v5_175_b{B}_tg{int(use_tg_p1)}_mt{num_mt_per_tg}_rep{mt_rep}_{math_mode}",
         input_names=["x_rot", "w_soa", "lut_p1", "lut_p2", "row_alpha"],
         output_names=["out"],
         source=source,
-        header=_QTIP_QTILE_SMALLB_HEADER,
+        header=_Coastline_QTILE_SMALLB_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
@@ -3570,11 +3570,11 @@ def _build_dual_small_b_qtile_v5_175_kernel(
     }}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_dual_smallb_qtile_v5_175_b{B}_tg{int(use_tg_p1)}_mt{num_mt_per_tg}_rep{mt_rep}_{math_mode}",
+        name=f"cquant_dual_smallb_qtile_v5_175_b{B}_tg{int(use_tg_p1)}_mt{num_mt_per_tg}_rep{mt_rep}_{math_mode}",
         input_names=["x_rot", "w_a", "lut_p1_a", "lut_p2_a", "alpha_a", "w_b", "lut_p1_b", "lut_p2_b", "alpha_b"],
         output_names=["out_a", "out_b"],
         source=source,
-        header=_QTIP_QTILE_SMALLB_HEADER,
+        header=_Coastline_QTILE_SMALLB_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
@@ -3665,11 +3665,11 @@ def _build_small_b_qtile_200_u4_kernel(
     }}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_smallb_qtile_200_u4_b{B}_tg{int(use_tg_lut)}_mt{num_mt_per_tg}_rep{mt_rep}_{math_mode}",
+        name=f"cquant_smallb_qtile_200_u4_b{B}_tg{int(use_tg_lut)}_mt{num_mt_per_tg}_rep{mt_rep}_{math_mode}",
         input_names=["x_rot", "w_u4", "lut", "row_alpha"],
         output_names=["out"],
         source=source,
-        header=_QTIP_QTILE_SMALLB_HEADER,
+        header=_Coastline_QTILE_SMALLB_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
@@ -3726,24 +3726,24 @@ def _build_shortlist_lm_head_u4_kernel(
             uint4 q3 = w4[base4 + 3u * 32u];
             uint32_t s = q3.w & 0xFFFu;
             uint4 q0 = w4[base4 + 0u * 32u];
-            acc[tm][ 0] = qtip200_row_{lut_suffix}(q0.x, s, {lut_arg}, x, acc[tm][ 0]);
-            acc[tm][ 1] = qtip200_row_{lut_suffix}(q0.y, s, {lut_arg}, x, acc[tm][ 1]);
-            acc[tm][ 2] = qtip200_row_{lut_suffix}(q0.z, s, {lut_arg}, x, acc[tm][ 2]);
-            acc[tm][ 3] = qtip200_row_{lut_suffix}(q0.w, s, {lut_arg}, x, acc[tm][ 3]);
+            acc[tm][ 0] = cquant200_row_{lut_suffix}(q0.x, s, {lut_arg}, x, acc[tm][ 0]);
+            acc[tm][ 1] = cquant200_row_{lut_suffix}(q0.y, s, {lut_arg}, x, acc[tm][ 1]);
+            acc[tm][ 2] = cquant200_row_{lut_suffix}(q0.z, s, {lut_arg}, x, acc[tm][ 2]);
+            acc[tm][ 3] = cquant200_row_{lut_suffix}(q0.w, s, {lut_arg}, x, acc[tm][ 3]);
             uint4 q1 = w4[base4 + 1u * 32u];
-            acc[tm][ 4] = qtip200_row_{lut_suffix}(q1.x, s, {lut_arg}, x, acc[tm][ 4]);
-            acc[tm][ 5] = qtip200_row_{lut_suffix}(q1.y, s, {lut_arg}, x, acc[tm][ 5]);
-            acc[tm][ 6] = qtip200_row_{lut_suffix}(q1.z, s, {lut_arg}, x, acc[tm][ 6]);
-            acc[tm][ 7] = qtip200_row_{lut_suffix}(q1.w, s, {lut_arg}, x, acc[tm][ 7]);
+            acc[tm][ 4] = cquant200_row_{lut_suffix}(q1.x, s, {lut_arg}, x, acc[tm][ 4]);
+            acc[tm][ 5] = cquant200_row_{lut_suffix}(q1.y, s, {lut_arg}, x, acc[tm][ 5]);
+            acc[tm][ 6] = cquant200_row_{lut_suffix}(q1.z, s, {lut_arg}, x, acc[tm][ 6]);
+            acc[tm][ 7] = cquant200_row_{lut_suffix}(q1.w, s, {lut_arg}, x, acc[tm][ 7]);
             uint4 q2 = w4[base4 + 2u * 32u];
-            acc[tm][ 8] = qtip200_row_{lut_suffix}(q2.x, s, {lut_arg}, x, acc[tm][ 8]);
-            acc[tm][ 9] = qtip200_row_{lut_suffix}(q2.y, s, {lut_arg}, x, acc[tm][ 9]);
-            acc[tm][10] = qtip200_row_{lut_suffix}(q2.z, s, {lut_arg}, x, acc[tm][10]);
-            acc[tm][11] = qtip200_row_{lut_suffix}(q2.w, s, {lut_arg}, x, acc[tm][11]);
-            acc[tm][12] = qtip200_row_{lut_suffix}(q3.x, s, {lut_arg}, x, acc[tm][12]);
-            acc[tm][13] = qtip200_row_{lut_suffix}(q3.y, s, {lut_arg}, x, acc[tm][13]);
-            acc[tm][14] = qtip200_row_{lut_suffix}(q3.z, s, {lut_arg}, x, acc[tm][14]);
-            acc[tm][15] = qtip200_row_{lut_suffix}(q3.w, s, {lut_arg}, x, acc[tm][15]);
+            acc[tm][ 8] = cquant200_row_{lut_suffix}(q2.x, s, {lut_arg}, x, acc[tm][ 8]);
+            acc[tm][ 9] = cquant200_row_{lut_suffix}(q2.y, s, {lut_arg}, x, acc[tm][ 9]);
+            acc[tm][10] = cquant200_row_{lut_suffix}(q2.z, s, {lut_arg}, x, acc[tm][10]);
+            acc[tm][11] = cquant200_row_{lut_suffix}(q2.w, s, {lut_arg}, x, acc[tm][11]);
+            acc[tm][12] = cquant200_row_{lut_suffix}(q3.x, s, {lut_arg}, x, acc[tm][12]);
+            acc[tm][13] = cquant200_row_{lut_suffix}(q3.y, s, {lut_arg}, x, acc[tm][13]);
+            acc[tm][14] = cquant200_row_{lut_suffix}(q3.z, s, {lut_arg}, x, acc[tm][14]);
+            acc[tm][15] = cquant200_row_{lut_suffix}(q3.w, s, {lut_arg}, x, acc[tm][15]);
 """
 
     if num_sg == 1:
@@ -3833,11 +3833,11 @@ def _build_shortlist_lm_head_u4_kernel(
 {epilogue}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_shortlist_u4_sg{num_sg}_mt{mt_per_tg}_sk{split_k}_tg{int(use_tg_lut)}_{math_mode}",
+        name=f"cquant_shortlist_u4_sg{num_sg}_mt{mt_per_tg}_sk{split_k}_tg{int(use_tg_lut)}_{math_mode}",
         input_names=input_names,
         output_names=["out"],
         source=source,
-        header=_QTIP_GEMV_HEADER,
+        header=_Coastline_GEMV_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
@@ -3859,7 +3859,7 @@ def _build_shortlist_sk_reduce_kernel(math_mode: str):
     out[idx] = T_OUT(total * float(row_alpha[real_row]));
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_shortlist_sk_reduce_{math_mode}",
+        name=f"cquant_shortlist_sk_reduce_{math_mode}",
         input_names=["partial", "row_alpha", "tile_ids"],
         output_names=["out"],
         source=source,
@@ -3964,7 +3964,7 @@ def _build_shortlist_argmax_conf_kernel(compute_conf: bool, math_mode: str):
 {pass2}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_shortlist_argmax_conf_c{int(compute_conf)}_{math_mode}",
+        name=f"cquant_shortlist_argmax_conf_c{int(compute_conf)}_{math_mode}",
         input_names=["logits", "tile_ids"],
         output_names=["vocab_id", "conf"],
         source=source,
@@ -3973,7 +3973,7 @@ def _build_shortlist_argmax_conf_kernel(compute_conf: bool, math_mode: str):
     )
 
 
-def qtip_lm_head_shortlist_gemv(
+def cquant_lm_head_shortlist_gemv(
     x_rot: mx.array,
     w_u4: mx.array,
     lut: mx.array,
@@ -3995,7 +3995,7 @@ def qtip_lm_head_shortlist_gemv(
     orig_shape = x_rot.shape
     n = int(orig_shape[-1])
     x_2d = x_rot.reshape(-1, n)
-    assert int(x_2d.shape[0]) == 1, f"qtip_lm_head_shortlist_gemv expects B==1, got B={x_2d.shape[0]}"
+    assert int(x_2d.shape[0]) == 1, f"cquant_lm_head_shortlist_gemv expects B==1, got B={x_2d.shape[0]}"
     assert w_u4.ndim == 5 and w_u4.dtype == mx.uint32, f"Expected 5D uint32 u4 lm_head, got {w_u4.shape} {w_u4.dtype}"
 
     tids = tile_ids.reshape(-1)
@@ -4179,11 +4179,11 @@ def _build_small_b_eighth_v5_175_kernel(B: int, math_mode: str):
 {epilogue}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_smallb_eighth_v5_175_b{B}_{math_mode}",
+        name=f"cquant_smallb_eighth_v5_175_b{B}_{math_mode}",
         input_names=["x_rot", "w_soa", "lut_p1", "lut_p2", "row_alpha"],
         output_names=["out"],
         source=source,
-        header=_QTIP_QTILE_SMALLB_HEADER,
+        header=_Coastline_QTILE_SMALLB_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
@@ -4256,11 +4256,11 @@ def _build_small_b_eighth_200_u4_kernel(B: int, mt_rep: int, math_mode: str):
     }}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_smallb_eighth_200_u4_b{B}_rep{mt_rep}_{math_mode}",
+        name=f"cquant_smallb_eighth_200_u4_b{B}_rep{mt_rep}_{math_mode}",
         input_names=["x_rot", "w_u4", "lut", "row_alpha"],
         output_names=["out"],
         source=source,
-        header=_QTIP_QTILE_SMALLB_HEADER,
+        header=_Coastline_QTILE_SMALLB_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
@@ -4276,7 +4276,7 @@ def _qtile_175_schedule(m_tiles: int, k_groups: int, B: int) -> Tuple[bool, int,
     return (True, 2, 1)
 
 
-def qtip_dual_gemm_small_b_175(
+def cquant_dual_gemm_small_b_175(
     x_rot: mx.array,
     w_soa_a: mx.array,
     lut_p1_a: mx.array,
@@ -4297,7 +4297,7 @@ def qtip_dual_gemm_small_b_175(
     orig_shape = x_rot.shape
     x_2d = x_rot.reshape(-1, n)
     B = int(x_2d.shape[0])
-    assert 2 <= B <= 9, f"qtip_dual_gemm_small_b_175 expects 2 <= B <= 9, got B={B}"
+    assert 2 <= B <= 9, f"cquant_dual_gemm_small_b_175 expects 2 <= B <= 9, got B={B}"
 
     m_tiles = m // 16
     k_groups = n // 512
@@ -4328,7 +4328,7 @@ def qtip_dual_gemm_small_b_175(
     return ya.reshape(*orig_shape[:-1], m), yb.reshape(*orig_shape[:-1], m)
 
 
-def qtip_gemm_small_b(
+def cquant_gemm_small_b(
     x_rot: mx.array,
     w_packed: mx.array,
     lut: mx.array,
@@ -4346,7 +4346,7 @@ def qtip_gemm_small_b(
     out_dtype: Optional[mx.Dtype] = None,
     math_mode: str = "fast",
 ) -> mx.array:
-    """Weight-stationary fused QTIP GEMM for small batches (2 <= B <= 9, or any B >= 1).
+    """Weight-stationary fused Coastline GEMM for small batches (2 <= B <= 9, or any B >= 1).
 
     For `2 <= B <= 9`, uses our zero-spill Quarter-Tile (4 rows/SG) single-pass kernel:
       - `1.75 bpw` 4D SoA + paired LUTs (`lut_p1`/`lut_p2`): V5 `HYB-Paired` Quarter-Tile
@@ -4523,14 +4523,14 @@ def _build_unpack_soa_to_dense_kernel(bpw_int: int, is_vec: bool, math_mode: str
     uint32_t u4  = w_soa[base +  4u * 32u];
     uint32_t u5  = w_soa[base +  5u * 32u];
     uint32_t u6  = w_soa[base +  6u * 32u];
-    qtip175_store_8rows<T_OUT>(u0, u1, u2, u3, u4, u5, u6, s, lut, dst_base, N_dim);
+    cquant175_store_8rows<T_OUT>(u0, u1, u2, u3, u4, u5, u6, s, lut, dst_base, N_dim);
     uint32_t u7  = w_soa[base +  7u * 32u];
     uint32_t u8  = w_soa[base +  8u * 32u];
     uint32_t u9  = w_soa[base +  9u * 32u];
     uint32_t u10 = w_soa[base + 10u * 32u];
     uint32_t u11 = w_soa[base + 11u * 32u];
     uint32_t u12 = w_soa[base + 12u * 32u];
-    qtip175_store_8rows<T_OUT>(u7, u8, u9, u10, u11, u12, u13, s, lut, dst_base + 8u * N_dim, N_dim);
+    cquant175_store_8rows<T_OUT>(u7, u8, u9, u10, u11, u12, u13, s, lut, dst_base + 8u * N_dim, N_dim);
 """
     elif bpw_int == 175 and is_vec:
         body = """
@@ -4542,10 +4542,10 @@ def _build_unpack_soa_to_dense_kernel(bpw_int: int, is_vec: bool, math_mode: str
     uint2 p1 = w2[base2 + 1u * 32u];
     uint2 p2 = w2[base2 + 2u * 32u];
     uint2 p3 = w2[base2 + 3u * 32u];
-    qtip175_store_8rows<T_OUT>(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, s, lut, dst_base, N_dim);
+    cquant175_store_8rows<T_OUT>(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, s, lut, dst_base, N_dim);
     uint2 p4 = w2[base2 + 4u * 32u];
     uint2 p5 = w2[base2 + 5u * 32u];
-    qtip175_store_8rows<T_OUT>(p3.y, p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, s, lut, dst_base + 8u * N_dim, N_dim);
+    cquant175_store_8rows<T_OUT>(p3.y, p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, s, lut, dst_base + 8u * N_dim, N_dim);
 """
     elif bpw_int == 200 and not is_vec:
         body = """
@@ -4554,9 +4554,9 @@ def _build_unpack_soa_to_dense_kernel(bpw_int: int, is_vec: bool, math_mode: str
     uint32_t s = u15 & 0xFFFu;
     MLX_MTL_PRAGMA_UNROLL
     for (uint r = 0u; r < 15u; ++r) {
-        qtip200_store_row<T_OUT>(w_soa[base + r * 32u], s, lut, dst_base + (size_t)r * N_dim);
+        cquant200_store_row<T_OUT>(w_soa[base + r * 32u], s, lut, dst_base + (size_t)r * N_dim);
     }
-    qtip200_store_row<T_OUT>(u15, s, lut, dst_base + (size_t)15u * N_dim);
+    cquant200_store_row<T_OUT>(u15, s, lut, dst_base + (size_t)15u * N_dim);
 """
     else:
         body = """
@@ -4565,24 +4565,24 @@ def _build_unpack_soa_to_dense_kernel(bpw_int: int, is_vec: bool, math_mode: str
     uint4 q3 = w4[base4 + 3u * 32u];
     uint32_t s = q3.w & 0xFFFu;
     uint4 q0 = w4[base4 + 0u * 32u];
-    qtip200_store_row<T_OUT>(q0.x, s, lut, dst_base + (size_t) 0u * N_dim);
-    qtip200_store_row<T_OUT>(q0.y, s, lut, dst_base + (size_t) 1u * N_dim);
-    qtip200_store_row<T_OUT>(q0.z, s, lut, dst_base + (size_t) 2u * N_dim);
-    qtip200_store_row<T_OUT>(q0.w, s, lut, dst_base + (size_t) 3u * N_dim);
+    cquant200_store_row<T_OUT>(q0.x, s, lut, dst_base + (size_t) 0u * N_dim);
+    cquant200_store_row<T_OUT>(q0.y, s, lut, dst_base + (size_t) 1u * N_dim);
+    cquant200_store_row<T_OUT>(q0.z, s, lut, dst_base + (size_t) 2u * N_dim);
+    cquant200_store_row<T_OUT>(q0.w, s, lut, dst_base + (size_t) 3u * N_dim);
     uint4 q1 = w4[base4 + 1u * 32u];
-    qtip200_store_row<T_OUT>(q1.x, s, lut, dst_base + (size_t) 4u * N_dim);
-    qtip200_store_row<T_OUT>(q1.y, s, lut, dst_base + (size_t) 5u * N_dim);
-    qtip200_store_row<T_OUT>(q1.z, s, lut, dst_base + (size_t) 6u * N_dim);
-    qtip200_store_row<T_OUT>(q1.w, s, lut, dst_base + (size_t) 7u * N_dim);
+    cquant200_store_row<T_OUT>(q1.x, s, lut, dst_base + (size_t) 4u * N_dim);
+    cquant200_store_row<T_OUT>(q1.y, s, lut, dst_base + (size_t) 5u * N_dim);
+    cquant200_store_row<T_OUT>(q1.z, s, lut, dst_base + (size_t) 6u * N_dim);
+    cquant200_store_row<T_OUT>(q1.w, s, lut, dst_base + (size_t) 7u * N_dim);
     uint4 q2 = w4[base4 + 2u * 32u];
-    qtip200_store_row<T_OUT>(q2.x, s, lut, dst_base + (size_t) 8u * N_dim);
-    qtip200_store_row<T_OUT>(q2.y, s, lut, dst_base + (size_t) 9u * N_dim);
-    qtip200_store_row<T_OUT>(q2.z, s, lut, dst_base + (size_t)10u * N_dim);
-    qtip200_store_row<T_OUT>(q2.w, s, lut, dst_base + (size_t)11u * N_dim);
-    qtip200_store_row<T_OUT>(q3.x, s, lut, dst_base + (size_t)12u * N_dim);
-    qtip200_store_row<T_OUT>(q3.y, s, lut, dst_base + (size_t)13u * N_dim);
-    qtip200_store_row<T_OUT>(q3.z, s, lut, dst_base + (size_t)14u * N_dim);
-    qtip200_store_row<T_OUT>(q3.w, s, lut, dst_base + (size_t)15u * N_dim);
+    cquant200_store_row<T_OUT>(q2.x, s, lut, dst_base + (size_t) 8u * N_dim);
+    cquant200_store_row<T_OUT>(q2.y, s, lut, dst_base + (size_t) 9u * N_dim);
+    cquant200_store_row<T_OUT>(q2.z, s, lut, dst_base + (size_t)10u * N_dim);
+    cquant200_store_row<T_OUT>(q2.w, s, lut, dst_base + (size_t)11u * N_dim);
+    cquant200_store_row<T_OUT>(q3.x, s, lut, dst_base + (size_t)12u * N_dim);
+    cquant200_store_row<T_OUT>(q3.y, s, lut, dst_base + (size_t)13u * N_dim);
+    cquant200_store_row<T_OUT>(q3.z, s, lut, dst_base + (size_t)14u * N_dim);
+    cquant200_store_row<T_OUT>(q3.w, s, lut, dst_base + (size_t)15u * N_dim);
 """
 
     source = f"""
@@ -4596,17 +4596,17 @@ def _build_unpack_soa_to_dense_kernel(bpw_int: int, is_vec: bool, math_mode: str
 {body}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_unpack_soa_dense_b{bpw_int}_vec{int(is_vec)}_{math_mode}",
+        name=f"cquant_unpack_soa_dense_b{bpw_int}_vec{int(is_vec)}_{math_mode}",
         input_names=["w_soa", "lut"],
         output_names=["out"],
         source=source,
-        header=_QTIP_DENSE_HEADER,
+        header=_Coastline_DENSE_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
 
 
-def qtip_unpack_soa_to_dense(
+def cquant_unpack_soa_to_dense(
     w_packed: mx.array,
     lut: mx.array,
     m: int,
@@ -4641,34 +4641,34 @@ def _build_unpack_raw_to_dense_kernel(bpw_int: int, math_mode: str):
     if bpw_int == 175:
         body = """
     const device uint32_t* w32 = reinterpret_cast<const device uint32_t*>(w_raw) + (size_t)seq_id * 14u;
-    uint32_t u13 = qtip_bswap32_d(w32[13]);
+    uint32_t u13 = cquant_bswap32_d(w32[13]);
     uint32_t s = u13 & 0xFFFu;
-    uint32_t u0  = qtip_bswap32_d(w32[0]);
-    uint32_t u1  = qtip_bswap32_d(w32[1]);
-    uint32_t u2  = qtip_bswap32_d(w32[2]);
-    uint32_t u3  = qtip_bswap32_d(w32[3]);
-    uint32_t u4  = qtip_bswap32_d(w32[4]);
-    uint32_t u5  = qtip_bswap32_d(w32[5]);
-    uint32_t u6  = qtip_bswap32_d(w32[6]);
-    qtip175_store_8rows<T_OUT>(u0, u1, u2, u3, u4, u5, u6, s, lut, dst_base, N_dim);
-    uint32_t u7  = qtip_bswap32_d(w32[7]);
-    uint32_t u8  = qtip_bswap32_d(w32[8]);
-    uint32_t u9  = qtip_bswap32_d(w32[9]);
-    uint32_t u10 = qtip_bswap32_d(w32[10]);
-    uint32_t u11 = qtip_bswap32_d(w32[11]);
-    uint32_t u12 = qtip_bswap32_d(w32[12]);
-    qtip175_store_8rows<T_OUT>(u7, u8, u9, u10, u11, u12, u13, s, lut, dst_base + 8u * N_dim, N_dim);
+    uint32_t u0  = cquant_bswap32_d(w32[0]);
+    uint32_t u1  = cquant_bswap32_d(w32[1]);
+    uint32_t u2  = cquant_bswap32_d(w32[2]);
+    uint32_t u3  = cquant_bswap32_d(w32[3]);
+    uint32_t u4  = cquant_bswap32_d(w32[4]);
+    uint32_t u5  = cquant_bswap32_d(w32[5]);
+    uint32_t u6  = cquant_bswap32_d(w32[6]);
+    cquant175_store_8rows<T_OUT>(u0, u1, u2, u3, u4, u5, u6, s, lut, dst_base, N_dim);
+    uint32_t u7  = cquant_bswap32_d(w32[7]);
+    uint32_t u8  = cquant_bswap32_d(w32[8]);
+    uint32_t u9  = cquant_bswap32_d(w32[9]);
+    uint32_t u10 = cquant_bswap32_d(w32[10]);
+    uint32_t u11 = cquant_bswap32_d(w32[11]);
+    uint32_t u12 = cquant_bswap32_d(w32[12]);
+    cquant175_store_8rows<T_OUT>(u7, u8, u9, u10, u11, u12, u13, s, lut, dst_base + 8u * N_dim, N_dim);
 """
     else:
         body = """
     const device uint32_t* w32 = reinterpret_cast<const device uint32_t*>(w_raw) + (size_t)seq_id * 16u;
-    uint32_t u15 = qtip_bswap32_d(w32[15]);
+    uint32_t u15 = cquant_bswap32_d(w32[15]);
     uint32_t s = u15 & 0xFFFu;
     MLX_MTL_PRAGMA_UNROLL
     for (uint r = 0u; r < 15u; ++r) {
-        qtip200_store_row<T_OUT>(qtip_bswap32_d(w32[r]), s, lut, dst_base + (size_t)r * N_dim);
+        cquant200_store_row<T_OUT>(cquant_bswap32_d(w32[r]), s, lut, dst_base + (size_t)r * N_dim);
     }
-    qtip200_store_row<T_OUT>(u15, s, lut, dst_base + (size_t)15u * N_dim);
+    cquant200_store_row<T_OUT>(u15, s, lut, dst_base + (size_t)15u * N_dim);
 """
 
     source = f"""
@@ -4685,17 +4685,17 @@ def _build_unpack_raw_to_dense_kernel(bpw_int: int, math_mode: str):
 {body}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_unpack_raw_dense_b{bpw_int}_{math_mode}",
+        name=f"cquant_unpack_raw_dense_b{bpw_int}_{math_mode}",
         input_names=["w_raw", "lut"],
         output_names=["out"],
         source=source,
-        header=_QTIP_DENSE_HEADER,
+        header=_Coastline_DENSE_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
 
 
-def qtip_unpack_raw_to_dense(
+def cquant_unpack_raw_to_dense(
     w_raw: mx.array,
     lut: mx.array,
     m: int,
@@ -4769,28 +4769,28 @@ def _build_unpack_soa_v5_to_dense_kernel(num_sg: int, math_mode: str):
         uint32_t u4  = w_soa[base +  4u * 32u];
         uint32_t u5  = w_soa[base +  5u * 32u];
         uint32_t u6  = w_soa[base +  6u * 32u];
-        qtip175_store_8rows_hyb<T_OUT>(u0, u1, u2, u3, u4, u5, u6, s, tg_p1, p2, dst_base, N_dim);
+        cquant175_store_8rows_hyb<T_OUT>(u0, u1, u2, u3, u4, u5, u6, s, tg_p1, p2, dst_base, N_dim);
         uint32_t u7  = w_soa[base +  7u * 32u];
         uint32_t u8  = w_soa[base +  8u * 32u];
         uint32_t u9  = w_soa[base +  9u * 32u];
         uint32_t u10 = w_soa[base + 10u * 32u];
         uint32_t u11 = w_soa[base + 11u * 32u];
         uint32_t u12 = w_soa[base + 12u * 32u];
-        qtip175_store_8rows_hyb<T_OUT>(u7, u8, u9, u10, u11, u12, u13, s, tg_p1, p2, dst_base + (size_t)8u * N_dim, N_dim);
+        cquant175_store_8rows_hyb<T_OUT>(u7, u8, u9, u10, u11, u12, u13, s, tg_p1, p2, dst_base + (size_t)8u * N_dim, N_dim);
     }}
 """
     return mx.fast.metal_kernel(
-        name=f"qtip_unpack_soa_v5_dense_sg{num_sg}_{math_mode}",
+        name=f"cquant_unpack_soa_v5_dense_sg{num_sg}_{math_mode}",
         input_names=["w_soa", "lut_p1", "lut_p2"],
         output_names=["out"],
         source=source,
-        header=_QTIP_DENSE_HEADER,
+        header=_Coastline_DENSE_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
     )
 
 
-def qtip_unpack_soa_v5_to_dense(
+def cquant_unpack_soa_v5_to_dense(
     w_soa: mx.array,
     lut_p1: mx.array,
     lut_p2: mx.array,
@@ -4842,7 +4842,7 @@ def qtip_unpack_soa_v5_to_dense(
     )[0]
 
 
-def _qtip_dense_matmul_rot(
+def _cquant_dense_matmul_rot(
     x_2d: mx.array,
     w_packed: mx.array,
     lut: mx.array,
@@ -4871,13 +4871,13 @@ def _qtip_dense_matmul_rot(
 
     if is_raw:
         try:
-            from coastline_mlx.kernels.decode import unpack_qtip_to_dense_mlx  # type: ignore
+            from coastline_mlx.kernels.decode import unpack_cquant_to_dense_mlx  # type: ignore
 
-            q_mat = unpack_qtip_to_dense_mlx(
+            q_mat = unpack_cquant_to_dense_mlx(
                 w_packed, _prepare_lut(lut), m, n, bpw, out_dtype=mm_dtype, repacked_soa=False, group_size=group_size
             )
         except Exception:
-            q_mat = qtip_unpack_raw_to_dense(w_packed, lut, m, n, bpw, out_dtype=mm_dtype, math_mode=math_mode)
+            q_mat = cquant_unpack_raw_to_dense(w_packed, lut, m, n, bpw, out_dtype=mm_dtype, math_mode=math_mode)
     elif (
         bpw_int == 175
         and (not is_vec)
@@ -4886,7 +4886,7 @@ def _qtip_dense_matmul_rot(
         and lut_p2 is not None
     ):
         # Empirically fastest on real 64-layer 27B pp512 (2 x uint4 128-bit stores + half LUT lookups)
-        q_mat = qtip_unpack_soa_v5_to_dense(
+        q_mat = cquant_unpack_soa_v5_to_dense(
             w_packed,
             lut_p1,
             lut_p2,
@@ -4896,7 +4896,7 @@ def _qtip_dense_matmul_rot(
             math_mode=math_mode,
         )
     elif k_aligned_soa:
-        q_mat = qtip_unpack_soa_to_dense(
+        q_mat = cquant_unpack_soa_to_dense(
             w_packed, lut, m, n, bpw,
             group_size=group_size,
             is_u2_or_u4=is_vec,
@@ -4904,9 +4904,9 @@ def _qtip_dense_matmul_rot(
             math_mode=math_mode,
         )
     else:
-        from coastline_mlx.kernels.decode import unpack_qtip_to_dense_mlx  # type: ignore
+        from coastline_mlx.kernels.decode import unpack_cquant_to_dense_mlx  # type: ignore
 
-        q_mat = unpack_qtip_to_dense_mlx(
+        q_mat = unpack_cquant_to_dense_mlx(
             w_packed, _prepare_lut(lut), m, n, bpw, out_dtype=mm_dtype, repacked_soa=True, group_size=group_size
         )
     y_raw = mx.matmul(x_2d.astype(mm_dtype), q_mat.T)
@@ -4915,7 +4915,7 @@ def _qtip_dense_matmul_rot(
 
 
 # ==============================================================================
-# 7. Clean Unified Entry Point (`qtip_linear_rot`)
+# 7. Clean Unified Entry Point (`cquant_linear_rot`)
 # ==============================================================================
 
 def _v5_175_dispatch_params(m: int, n: int) -> Tuple[str, int]:
@@ -4932,7 +4932,7 @@ def _v5_175_dispatch_params(m: int, n: int) -> Tuple[str, int]:
     return ("mt_per_sg", 5)
 
 
-def qtip_linear_rot(
+def cquant_linear_rot(
     x_rot: mx.array,
     w_packed: mx.array,
     lut: mx.array,
@@ -4954,13 +4954,13 @@ def qtip_linear_rot(
     use_tg_lut: Optional[bool] = None,
     math_mode: str = "fast",
 ) -> mx.array:
-    """Unified QTIP rotated linear projection: `y_rot = (x_rot @ Q.T) * row_alpha`.
+    """Unified Coastline rotated linear projection: `y_rot = (x_rot @ Q.T) * row_alpha`.
 
     Automatically selects the fastest path based on batch size `B`, weight layout
     (`uint8` raw vs `uint32` SoA vs `uint2`/`uint4` vectorized), paired LUT availability,
     and profiled M4 Max dispatch rules:
       - `B == 1`:     V5 `HYB-Paired` Metal GEMV when paired LUTs are available (or `v1`..`v4`).
-      - `2 <= B <= 8`: Weight-stationary fused `qtip_gemm_small_b` (0-TG L1-LUT path for max occupancy).
+      - `2 <= B <= 8`: Weight-stationary fused `cquant_gemm_small_b` (0-TG L1-LUT path for max occupancy).
       - `B > 8`:      Fast V5 `HYB-Paired` 128-bit dense unpack + `mx.matmul` + FP32 `row_alpha`.
     """
     bpw_int = _normalize_bpw(bpw)
@@ -4975,7 +4975,7 @@ def qtip_linear_rot(
     k_aligned_soa = (group_size == 32) and (n % (16 * group_size) == 0)
 
     if variant == "dense":
-        y = _qtip_dense_matmul_rot(
+        y = _cquant_dense_matmul_rot(
             x_2d, w_packed, lut, row_alpha, m, n, bpw,
             group_size=group_size,
             is_u2_or_u4=is_vec,
@@ -4987,7 +4987,7 @@ def qtip_linear_rot(
         return y.reshape(*orig_shape[:-1], m)
 
     if variant == "small_b":
-        return qtip_gemm_small_b(
+        return cquant_gemm_small_b(
             x_rot, w_packed, lut, row_alpha, m, n, bpw,
             group_size=group_size,
             is_u2_or_u4=is_vec,
@@ -5003,7 +5003,7 @@ def qtip_linear_rot(
     if B > 1:
         if (not is_raw) and k_aligned_soa and B <= 9 and variant == "auto":
             # Uses zero-spill single-pass Quarter-Tile V5 HYB-Paired (1.75 bpw) or Quarter-Tile u4 (2.00 bpw)
-            return qtip_gemm_small_b(
+            return cquant_gemm_small_b(
                 x_rot, w_packed, lut, row_alpha, m, n, bpw,
                 group_size=group_size,
                 is_u2_or_u4=is_vec,
@@ -5014,7 +5014,7 @@ def qtip_linear_rot(
                 out_dtype=out_dt,
                 math_mode=math_mode,
             )
-        y = _qtip_dense_matmul_rot(
+        y = _cquant_dense_matmul_rot(
             x_2d, w_packed, lut, row_alpha, m, n, bpw,
             group_size=group_size,
             is_u2_or_u4=is_vec,
@@ -5027,7 +5027,7 @@ def qtip_linear_rot(
 
     # B == 1 decode GEMV dispatch
     if is_raw or variant == "v1":
-        return qtip_gemv_v1_raw(
+        return cquant_gemv_v1_raw(
             x_rot, w_packed, lut, row_alpha, m, n, bpw,
             num_sg=4 if num_sg is None else num_sg,
             use_tg_lut=True if use_tg_lut is None else use_tg_lut,
@@ -5036,7 +5036,7 @@ def qtip_linear_rot(
         )
 
     if not k_aligned_soa:
-        y = _qtip_dense_matmul_rot(
+        y = _cquant_dense_matmul_rot(
             x_2d, w_packed, lut, row_alpha, m, n, bpw,
             group_size=group_size,
             is_u2_or_u4=is_vec,
@@ -5059,7 +5059,7 @@ def qtip_linear_rot(
             if p1_use is not None and p2_use is not None:
                 v5_mode, default_v5_sg = _v5_175_dispatch_params(m, n)
                 v5_sg = default_v5_sg if num_sg is None else int(num_sg)
-                return qtip_gemv_v5_hyb_175(
+                return cquant_gemv_v5_hyb_175(
                     x_rot, w_packed, p1_use, p2_use, row_alpha, m, n,
                     num_sg=v5_sg,
                     mode=v5_mode,
@@ -5069,7 +5069,7 @@ def qtip_linear_rot(
         elif bpw_int == 200:
             if variant == "auto" and is_vec and num_sg is None and m_tiles_per_tg is None and split_k is None:
                 # Empirically fastest on real M4 Max lm_head [248320, 5120]: V4 u4 with 8 KB TG LUT (2.71 ms)
-                return qtip_gemv_v4_vec(
+                return cquant_gemv_v4_vec(
                     x_rot, w_packed, lut, row_alpha, m, n, bpw,
                     group_size=group_size,
                     num_sg=4,
@@ -5081,7 +5081,7 @@ def qtip_linear_rot(
                 )
             p2_use = lut_p2 if lut_p2 is not None else (build_paired_lut_200(lut) if variant == "v5" else None)
             if p2_use is not None:
-                return qtip_gemv_v5_hyb_200(
+                return cquant_gemv_v5_hyb_200(
                     x_rot, w_packed, lut, p2_use, row_alpha, m, n,
                     num_sg=4 if num_sg is None else int(num_sg),
                     is_u4=is_vec,
@@ -5106,7 +5106,7 @@ def qtip_linear_rot(
 
     # 5D u2/u4 weights: route explicit v2/v3 cleanly through vectorized v4 with matching LUT placement
     if is_vec and eff_variant in ("v2", "v3"):
-        return qtip_gemv_v4_vec(
+        return cquant_gemv_v4_vec(
             x_rot, w_packed, lut, row_alpha, m, n, bpw,
             group_size=group_size,
             num_sg=eff_num_sg,
@@ -5118,7 +5118,7 @@ def qtip_linear_rot(
         )
 
     if eff_variant == "v2":
-        return qtip_gemv_v2_soa_tg(
+        return cquant_gemv_v2_soa_tg(
             x_rot, w_packed, lut, row_alpha, m, n, bpw,
             group_size=group_size,
             num_sg=eff_num_sg,
@@ -5128,7 +5128,7 @@ def qtip_linear_rot(
             math_mode=math_mode,
         )
     if eff_variant == "v3":
-        return qtip_gemv_v3_soa_l1(
+        return cquant_gemv_v3_soa_l1(
             x_rot, w_packed, lut, row_alpha, m, n, bpw,
             group_size=group_size,
             num_sg=eff_num_sg,
@@ -5138,7 +5138,7 @@ def qtip_linear_rot(
             math_mode=math_mode,
         )
     if eff_variant == "v4":
-        return qtip_gemv_v4_vec(
+        return cquant_gemv_v4_vec(
             x_rot, w_packed, lut, row_alpha, m, n, bpw,
             group_size=group_size,
             num_sg=eff_num_sg,
@@ -5149,7 +5149,7 @@ def qtip_linear_rot(
             math_mode=math_mode,
         )
     raise ValueError(
-        f"Unknown QTIP GEMV variant={variant!r}; expected 'auto', 'v1', 'v2', 'v3', 'v4', 'v5', 'small_b', or 'dense'"
+        f"Unknown Coastline GEMV variant={variant!r}; expected 'auto', 'v1', 'v2', 'v3', 'v4', 'v5', 'small_b', or 'dense'"
     )
 
 
@@ -5157,20 +5157,20 @@ __all__ = [
     "DEFAULT_GEMV_CONFIG",
     "build_paired_luts_175",
     "build_paired_lut_200",
-    "qtip_gemv_v1_raw",
-    "qtip_gemv_v2_soa_tg",
-    "qtip_gemv_v3_soa_l1",
-    "qtip_gemv_v4_vec",
-    "qtip_gemv_v5_hyb_175",
-    "qtip_dual_gemv_v5_hyb_175",
-    "qtip_gemv_v5_hyb_200",
-    "qtip_dual_gemv_175",
-    "qtip_dual_gemm_small_b_175",
-    "qtip_gemm_small_b",
-    "qtip_lm_head_shortlist_gemv",
+    "cquant_gemv_v1_raw",
+    "cquant_gemv_v2_soa_tg",
+    "cquant_gemv_v3_soa_l1",
+    "cquant_gemv_v4_vec",
+    "cquant_gemv_v5_hyb_175",
+    "cquant_dual_gemv_v5_hyb_175",
+    "cquant_gemv_v5_hyb_200",
+    "cquant_dual_gemv_175",
+    "cquant_dual_gemm_small_b_175",
+    "cquant_gemm_small_b",
+    "cquant_lm_head_shortlist_gemv",
     "shortlist_argmax_and_confidence",
-    "qtip_unpack_soa_v5_to_dense",
-    "qtip_unpack_soa_to_dense",
-    "qtip_unpack_raw_to_dense",
-    "qtip_linear_rot",
+    "cquant_unpack_soa_v5_to_dense",
+    "cquant_unpack_soa_to_dense",
+    "cquant_unpack_raw_to_dense",
+    "cquant_linear_rot",
 ]

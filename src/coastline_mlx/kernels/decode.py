@@ -1,4 +1,4 @@
-"""Apple Silicon Metal / MLX kernels for QTIP L=12 circular tail-biting trellis unpacking.
+"""Apple Silicon Metal / MLX kernels for Coastline L=12 circular cyclic codebook unpacking.
 
 Provides bit-exact, compiled-once (`@functools.lru_cache`) Metal kernels via `mx.fast.metal_kernel`
 matching the Coastline packed checkpoint format with zero mismatches across 1.75 bpw (`[2,2,2,1]*64`,
@@ -16,9 +16,9 @@ matching the Coastline packed checkpoint format with zero mismatches across 1.75
        - `repack_200_soa_u4` -> `[m//16, k_groups, 4, group_size, 4]` `uint32`
        - `unrepack_soa_to_raw(repacked, m, n, bpw)` -> lossless round-trip in pure MLX ops
   3. Direct dequant-to-dense kernel (zero intermediate `uint16` DRAM buffer, for prefill GEMM):
-       - `unpack_qtip_to_dense_mlx(packed, lut, m, n, bpw, out_dtype, repacked_soa, group_size)`
+       - `unpack_cquant_to_dense_mlx(packed, lut, m, n, bpw, out_dtype, repacked_soa, group_size)`
   4. Fast sparse row256 1.75 bpw embedding lookup (reads only 1,120 bytes/token at d=5120):
-       - `embed_lookup_qtip_mlx(packed, lut, row_alpha, token_ids, hidden_size)` -> FP32 `(*S, d)`
+       - `embed_lookup_cquant_mlx(packed, lut, row_alpha, token_ids, hidden_size)` -> FP32 `(*S, d)`
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ import mlx.core as mx
 # ==============================================================================
 
 _UNPACK_175_SEQ_HEADER = r"""
-inline uint qtip_extract_v7(const threadgroup uint8_t* buf, uint g) {
+inline uint cquant_extract_v7(const threadgroup uint8_t* buf, uint g) {
     uint bit_pos = g * 7u;
     uint byte_idx = bit_pos >> 3;
     uint bit_off = bit_pos & 7u;
@@ -45,7 +45,7 @@ inline uint qtip_extract_v7(const threadgroup uint8_t* buf, uint g) {
 
 _DENSE_DECODE_HEADER = r"""
 template <typename LUT_T, typename OUT_T>
-inline uint qtip_emit_175_chunk(
+inline uint cquant_emit_175_chunk(
     uint s,
     uint hi,
     uint lo,
@@ -86,7 +86,7 @@ inline uint qtip_emit_175_chunk(
 }
 
 template <typename LUT_T, typename OUT_T>
-inline uint qtip_emit_200_row(
+inline uint cquant_emit_200_row(
     uint s,
     uint w,
     const threadgroup LUT_T* tg_lut,
@@ -116,7 +116,7 @@ inline uint qtip_emit_200_row(
 }
 
 template <int WORDS, int SOA_VEC>
-inline uint qtip_load_soa_word(
+inline uint cquant_load_soa_word(
     const device uint32_t* packed,
     ulong mg,
     uint lane,
@@ -165,9 +165,9 @@ def _get_unpack_175_seq_kernel():
             return;
         }
 
-        uint vm2 = qtip_extract_v7(sbuf[local_s], (g + 62u) & 63u);
-        uint vm1 = qtip_extract_v7(sbuf[local_s], (g + 63u) & 63u);
-        uint v0  = qtip_extract_v7(sbuf[local_s], g);
+        uint vm2 = cquant_extract_v7(sbuf[local_s], (g + 62u) & 63u);
+        uint vm1 = cquant_extract_v7(sbuf[local_s], (g + 63u) & 63u);
+        uint v0  = cquant_extract_v7(sbuf[local_s], g);
         uint w21 = (vm2 << 14) | (vm1 << 7) | v0;
 
         ushort4 st = ushort4(
@@ -304,7 +304,7 @@ def _get_unpack_175_dense_raw_kernel():
                     |  uint(p[off + 6u]);
             device OUT_T* row0 = tile_out + ulong(c * 2u) * n_cols;
             device OUT_T* row1 = row0 + n_cols;
-            s = qtip_emit_175_chunk<LUT_T, OUT_T>(s, hi, lo, tg_lut, row0, row1);
+            s = cquant_emit_175_chunk<LUT_T, OUT_T>(s, hi, lo, tg_lut, row0, row1);
         }
     """
     return mx.fast.metal_kernel(
@@ -346,40 +346,40 @@ def _get_unpack_175_dense_soa_kernel():
 
         device OUT_T* tile_out = out + (ulong(mt) * 16ul) * n_cols + ulong(kt) * 16ul;
 
-        // Tail-biting initial state sits in bottom 12 bits of word 13
-        uint w13 = qtip_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, 13u);
+        // Cyclic initial state sits in bottom 12 bits of word 13
+        uint w13 = cquant_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, 13u);
         uint s = w13 & 0xFFFu;
 
         for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
             uint wb = half_idx * 7u;
-            uint w0 = qtip_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, wb + 0u);
-            uint w1 = qtip_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, wb + 1u);
-            uint w2 = qtip_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, wb + 2u);
-            uint w3 = qtip_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, wb + 3u);
-            uint w4 = qtip_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, wb + 4u);
-            uint w5 = qtip_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, wb + 5u);
+            uint w0 = cquant_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, wb + 0u);
+            uint w1 = cquant_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, wb + 1u);
+            uint w2 = cquant_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, wb + 2u);
+            uint w3 = cquant_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, wb + 3u);
+            uint w4 = cquant_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, wb + 4u);
+            uint w5 = cquant_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, wb + 5u);
             uint w6 = (half_idx == 0u)
-                ? qtip_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, 6u)
+                ? cquant_load_soa_word<14, SOA_VEC>(packed, mg, lane, group_size, 6u)
                 : w13;
 
             device OUT_T* h_out = tile_out + ulong(half_idx * 8u) * n_cols;
 
             // Chunk 0 (bytes 0..6 -> rows +0, +1)
-            s = qtip_emit_175_chunk<LUT_T, OUT_T>(
+            s = cquant_emit_175_chunk<LUT_T, OUT_T>(
                 s, w0, w1 >> 8, tg_lut, h_out + 0ul * n_cols, h_out + 1ul * n_cols
             );
             // Chunk 1 (bytes 7..13 -> rows +2, +3)
-            s = qtip_emit_175_chunk<LUT_T, OUT_T>(
+            s = cquant_emit_175_chunk<LUT_T, OUT_T>(
                 s, (w1 << 24) | (w2 >> 8), ((w2 & 0xFFu) << 16) | (w3 >> 16),
                 tg_lut, h_out + 2ul * n_cols, h_out + 3ul * n_cols
             );
             // Chunk 2 (bytes 14..20 -> rows +4, +5)
-            s = qtip_emit_175_chunk<LUT_T, OUT_T>(
+            s = cquant_emit_175_chunk<LUT_T, OUT_T>(
                 s, (w3 << 16) | (w4 >> 16), ((w4 & 0xFFFFu) << 8) | (w5 >> 24),
                 tg_lut, h_out + 4ul * n_cols, h_out + 5ul * n_cols
             );
             // Chunk 3 (bytes 21..27 -> rows +6, +7)
-            s = qtip_emit_175_chunk<LUT_T, OUT_T>(
+            s = cquant_emit_175_chunk<LUT_T, OUT_T>(
                 s, (w5 << 8) | (w6 >> 24), w6 & 0xFFFFFFu,
                 tg_lut, h_out + 6ul * n_cols, h_out + 7ul * n_cols
             );
@@ -427,7 +427,7 @@ def _get_unpack_200_dense_raw_kernel():
                    | (uint(p[off + 1u]) << 16)
                    | (uint(p[off + 2u]) <<  8)
                    |  uint(p[off + 3u]);
-            s = qtip_emit_200_row<LUT_T, OUT_T>(s, w, tg_lut, tile_out + ulong(r) * n_cols);
+            s = cquant_emit_200_row<LUT_T, OUT_T>(s, w, tg_lut, tile_out + ulong(r) * n_cols);
         }
     """
     return mx.fast.metal_kernel(
@@ -469,14 +469,14 @@ def _get_unpack_200_dense_soa_kernel():
 
         device OUT_T* tile_out = out + (ulong(mt) * 16ul) * n_cols + ulong(kt) * 16ul;
 
-        // Tail-biting initial state sits in bottom 12 bits of word 15
-        uint w15 = qtip_load_soa_word<16, SOA_VEC>(packed, mg, lane, group_size, 15u);
+        // Cyclic initial state sits in bottom 12 bits of word 15
+        uint w15 = cquant_load_soa_word<16, SOA_VEC>(packed, mg, lane, group_size, 15u);
         uint s = w15 & 0xFFFu;
         for (uint r = 0u; r < 15u; ++r) {
-            uint w = qtip_load_soa_word<16, SOA_VEC>(packed, mg, lane, group_size, r);
-            s = qtip_emit_200_row<LUT_T, OUT_T>(s, w, tg_lut, tile_out + ulong(r) * n_cols);
+            uint w = cquant_load_soa_word<16, SOA_VEC>(packed, mg, lane, group_size, r);
+            s = cquant_emit_200_row<LUT_T, OUT_T>(s, w, tg_lut, tile_out + ulong(r) * n_cols);
         }
-        qtip_emit_200_row<LUT_T, OUT_T>(s, w15, tg_lut, tile_out + 15ul * n_cols);
+        cquant_emit_200_row<LUT_T, OUT_T>(s, w15, tg_lut, tile_out + 15ul * n_cols);
     """
     return mx.fast.metal_kernel(
         name="coastline_unpack_200_dense_soa",
@@ -489,7 +489,7 @@ def _get_unpack_200_dense_soa_kernel():
 
 
 @functools.lru_cache(maxsize=None)
-def _get_embed_lookup_qtip_kernel():
+def _get_embed_lookup_cquant_kernel():
     source = r"""
         threadgroup LUT_T tg_lut[4096];
         uint tid_tg = thread_index_in_threadgroup;
@@ -553,7 +553,7 @@ def _get_embed_lookup_qtip_kernel():
         }
     """
     return mx.fast.metal_kernel(
-        name="coastline_embed_lookup_qtip_175",
+        name="coastline_embed_lookup_cquant_175",
         input_names=["packed", "lut", "row_alpha", "token_ids", "cfg"],
         output_names=["out"],
         source=source,
@@ -567,7 +567,7 @@ def _get_embed_lookup_qtip_kernel():
 
 
 def unpack_175_sequences_mlx(packed: mx.array) -> mx.array:
-    """Unpack `[N, 56]` `uint8` 1.75 bpw QTIP sequences -> bit-exact `[N, 256]` `uint16` states."""
+    """Unpack `[N, 56]` `uint8` 1.75 bpw Coastline sequences -> bit-exact `[N, 256]` `uint16` states."""
     if packed.ndim != 2 or int(packed.shape[1]) != 56:
         raise ValueError(f"Expected packed shape (N, 56) for 1.75 bpw, got {tuple(packed.shape)}")
     if packed.dtype != mx.uint8:
@@ -588,7 +588,7 @@ def unpack_175_sequences_mlx(packed: mx.array) -> mx.array:
 
 
 def unpack_200_sequences_mlx(packed: mx.array) -> mx.array:
-    """Unpack `[N, 64]` `uint8` 2.00 bpw QTIP sequences -> bit-exact `[N, 256]` `uint16` states."""
+    """Unpack `[N, 64]` `uint8` 2.00 bpw Coastline sequences -> bit-exact `[N, 256]` `uint16` states."""
     if packed.ndim != 2 or int(packed.shape[1]) != 64:
         raise ValueError(f"Expected packed shape (N, 64) for 2.00 bpw, got {tuple(packed.shape)}")
     if packed.dtype != mx.uint8:
@@ -615,7 +615,7 @@ def unpack_matrix_state_idx_mlx(
     bpw: float,
     layout: str = "tile16x16",
 ) -> mx.array:
-    """Unpack minimal `uint8` QTIP bitstream back to bit-exact 2D `[m, n]` `uint16` `state_idx`."""
+    """Unpack minimal `uint8` Coastline bitstream back to bit-exact 2D `[m, n]` `uint16` `state_idx`."""
     m = int(m)
     n = int(n)
     b_round = round(float(bpw), 3)
@@ -642,7 +642,7 @@ def unpack_matrix_state_idx_mlx(
             raise ValueError(f"Expected {expected_seqs} sequences for ({m}, {n}), got {int(seqs.shape[0])}")
         return seqs.reshape(m, n)
 
-    raise ValueError(f"Unknown QTIP matrix layout: {layout!r} (expected 'tile16x16' or 'row256')")
+    raise ValueError(f"Unknown Coastline matrix layout: {layout!r} (expected 'tile16x16' or 'row256')")
 
 
 # ==============================================================================
@@ -725,7 +725,7 @@ def repack_175_soa(
     """Repack `[m*n//256, 56]` `uint8` (`tile16x16`) -> `[m//16, k_groups, 14, group_size]` `uint32`.
 
     Big-endian `uint32` words per tile; `out[mt, kg, 13, lane] & 0xFFFu` is the exact
-    tail-biting initial state `s0`. Zero byte overhead.
+    cyclic initial state `s0`. Zero byte overhead.
     """
     return _repack_soa_impl(packed, m=m, n=n, words=14, vec=1, group_size=group_size)
 
@@ -749,7 +749,7 @@ def repack_200_soa(
     """Repack `[m*n//256, 64]` `uint8` (`tile16x16`) -> `[m//16, k_groups, 16, group_size]` `uint32`.
 
     Big-endian `uint32` words per tile; `out[mt, kg, 15, lane] & 0xFFFu` is the exact
-    tail-biting initial state `s0`. Zero byte overhead.
+    cyclic initial state `s0`. Zero byte overhead.
     """
     return _repack_soa_impl(packed, m=m, n=n, words=16, vec=1, group_size=group_size)
 
@@ -811,7 +811,7 @@ def unrepack_soa_to_raw(repacked: mx.array, m: int, n: int, bpw: float) -> mx.ar
 # ==============================================================================
 
 
-def unpack_qtip_to_dense_mlx(
+def unpack_cquant_to_dense_mlx(
     packed: mx.array,
     lut: mx.array,
     m: int,
@@ -823,7 +823,7 @@ def unpack_qtip_to_dense_mlx(
     *,
     dtype: Optional[mx.Dtype] = None,
 ) -> mx.array:
-    """Fused single-kernel QTIP dequant directly from packed bitstream/SoA to row-major `[m, n]` `out_dtype`.
+    """Fused single-kernel Coastline dequant directly from packed bitstream/SoA to row-major `[m, n]` `out_dtype`.
 
     Caches the 4,096-entry LUT in threadgroup shared memory (`tg_lut[4096]`), unpacks each
     `16x16` tile on the fly, and writes directly to `[m, n]` without materializing any
@@ -910,19 +910,19 @@ def unpack_qtip_to_dense_mlx(
 # ==============================================================================
 
 
-def embed_lookup_qtip_mlx(
+def embed_lookup_cquant_mlx(
     packed: mx.array,
     lut: mx.array,
     row_alpha: mx.array,
     token_ids: mx.array,
     hidden_size: int = 5120,
 ) -> mx.array:
-    """Sparse row256 1.75 bpw QTIP embedding lookup returning FP32 `(*token_ids.shape, hidden_size)`.
+    """Sparse row256 1.75 bpw Coastline embedding lookup returning FP32 `(*token_ids.shape, hidden_size)`.
 
     Reads ONLY the requested tokens (`hidden_size // 256` blocks × `56` bytes = `1,120` bytes/token
     at `hidden_size=5120`), decodes 256 states per thread, and computes
-    `float(lut[s]) * float(row_alpha[tid])` in exact IEEE FP32 matching `QTIPEmbeddingTrainable`
-    before the caller applies `emb_rht.apply_last_inv(...)` in FP32 and casts to BF16.
+    `float(lut[s]) * float(row_alpha[tid])` in exact IEEE FP32 matching `CoastlineEmbeddingTrainable`
+    before the caller applies `emb_basis.apply_last_inv(...)` in FP32 and casts to BF16.
     """
     hidden_size = int(hidden_size)
     if hidden_size <= 0 or (hidden_size % 256) != 0:
@@ -954,7 +954,7 @@ def embed_lookup_qtip_mlx(
     grid_x = ((total_blocks + 255) // 256) * 256
     cfg = mx.array([blocks_per_row], dtype=mx.uint32)
 
-    kernel = _get_embed_lookup_qtip_kernel()
+    kernel = _get_embed_lookup_cquant_kernel()
     out_2d = kernel(
         inputs=[packed, lut_1d, row_alpha_1d, flat_ids, cfg],
         output_shapes=[(n_tok, hidden_size)],
@@ -976,6 +976,6 @@ __all__ = [
     "repack_200_soa",
     "repack_200_soa_u4",
     "unrepack_soa_to_raw",
-    "unpack_qtip_to_dense_mlx",
-    "embed_lookup_qtip_mlx",
+    "unpack_cquant_to_dense_mlx",
+    "embed_lookup_cquant_mlx",
 ]

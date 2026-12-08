@@ -60,6 +60,7 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = False
     stream_options: Optional[StreamOptions] = None
     seed: Optional[int] = None
+    enable_thinking: Optional[bool] = None
 
 
 class CompletionRequest(BaseModel):
@@ -73,6 +74,7 @@ class CompletionRequest(BaseModel):
     stream: bool = False
     stream_options: Optional[StreamOptions] = None
     seed: Optional[int] = None
+    enable_thinking: Optional[bool] = None
 
 
 # ==============================================================================
@@ -151,16 +153,24 @@ class CoastlineEngine:
         self._gpu_lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")
 
-    def format_chat_prompt(self, messages: Sequence[ChatMessage]) -> str:
+    def format_chat_prompt(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        enable_thinking: Optional[bool] = None,
+    ) -> str:
         norm = [{"role": m.role, "content": _extract_message_text(m.content)} for m in messages]
         if hasattr(self.tokenizer, "apply_chat_template") and getattr(
             self.tokenizer, "chat_template", None
         ):
-            return self.tokenizer.apply_chat_template(
-                norm,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
+            kwargs: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+            if enable_thinking is not None:
+                kwargs["enable_thinking"] = bool(enable_thinking)
+            try:
+                return self.tokenizer.apply_chat_template(norm, **kwargs)
+            except TypeError:
+                kwargs.pop("enable_thinking", None)
+                return self.tokenizer.apply_chat_template(norm, **kwargs)
         # Clean fallback for custom/minimal tokenizers without a chat template
         lines = [f"{m['role']}: {m['content']}" for m in norm]
         lines.append("assistant:")
@@ -392,7 +402,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
     """Create the OpenAI-compatible FastAPI app bound to `engine`."""
     app = FastAPI(
         title="Coastline MLX Server",
-        version="0.1.0",
+        version="0.2.0",
         description="OpenAI-compatible Apple Silicon MLX inference server by inductive.ml",
     )
     app.add_middleware(
@@ -432,7 +442,9 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
         if not req.messages:
             raise HTTPException(status_code=400, detail="messages must be non-empty")
 
-        prompt_text = engine.format_chat_prompt(req.messages)
+        prompt_text = engine.format_chat_prompt(
+            req.messages, enable_thinking=req.enable_thinking
+        )
         prompt_ids = engine.encode_prompt(prompt_text)
         max_tokens = (
             req.max_completion_tokens

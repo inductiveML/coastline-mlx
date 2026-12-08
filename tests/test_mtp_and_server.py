@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from coastline_mlx.layers import CoastlineQTIPEmbedding, CoastlineQTIPLinear, CoastlineQTIPLMHead
+from coastline_mlx.layers import CoastlineQuantEmbedding, CoastlineQuantLinear, CoastlineQuantLMHead
 from coastline_mlx.model import (
     CoastlineGDNCache,
     CoastlineQwen38Config,
@@ -29,13 +29,13 @@ from coastline_mlx.mtp import (
 from coastline_mlx.server import CoastlineEngine, create_app
 
 
-def _make_random_linear(m: int, n: int, bpw: float = 1.75, seed: int = 0) -> CoastlineQTIPLinear:
+def _make_random_linear(m: int, n: int, bpw: float = 1.75, seed: int = 0) -> CoastlineQuantLinear:
     mx.random.seed(seed)
     bpb = 56 if round(bpw, 3) == 1.750 else 64
     raw = mx.random.randint(0, 256, ((m * n) // 256, bpb), dtype=mx.uint8)
     lut = (mx.random.normal((4096,)) * 0.15).astype(mx.float16)
     alpha = mx.random.uniform(0.5, 1.5, (m,)).astype(mx.float16)
-    return CoastlineQTIPLinear.from_raw_packed(raw, lut, alpha, m, n, bpw=bpw, repack_mode="soa")
+    return CoastlineQuantLinear.from_raw_packed(raw, lut, alpha, m, n, bpw=bpw, repack_mode="soa")
 
 
 def _build_mini_hybrid_model(seed: int = 1234) -> CoastlineQwen38Model:
@@ -63,14 +63,14 @@ def _build_mini_hybrid_model(seed: int = 1234) -> CoastlineQwen38Model:
     emb_raw = mx.random.randint(0, 256, (cfg.vocab_size * (cfg.hidden_size // 256), 56), dtype=mx.uint8)
     emb_lut = (mx.random.normal((4096,)) * 0.1).astype(mx.float16)
     emb_alpha = mx.random.uniform(0.5, 1.5, (cfg.vocab_size,)).astype(mx.float16)
-    model.embed_tokens = CoastlineQTIPEmbedding(
+    model.embed_tokens = CoastlineQuantEmbedding(
         emb_raw, emb_lut, emb_alpha, cfg.vocab_size, cfg.hidden_size, bpw=1.75
     )
 
     hd_raw = mx.random.randint(0, 256, ((cfg.vocab_size * cfg.hidden_size) // 256, 64), dtype=mx.uint8)
     hd_lut = (mx.random.normal((4096,)) * 0.1).astype(mx.float16)
     hd_alpha = mx.random.uniform(0.5, 1.5, (cfg.vocab_size,)).astype(mx.float16)
-    model.lm_head = CoastlineQTIPLMHead.from_raw_packed(
+    model.lm_head = CoastlineQuantLMHead.from_raw_packed(
         hd_raw, hd_lut, hd_alpha, cfg.vocab_size, cfg.hidden_size, bpw=2.0, repack_mode="soa", n_vocab_blocks=1
     )
 

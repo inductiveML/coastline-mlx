@@ -1,17 +1,17 @@
-"""Zero-dependency pure-Python/NumPy exact Rademacher & Paley-Kronecker matrices for MLX.
+"""Zero-dependency pure-Python/NumPy exact SignVector & factored orthogonal matrices for MLX.
 
-Deterministic MT19937 Rademacher sign
-vectors and exact FP64->FP32 Paley Type I / Type II / Sylvester unitary Hadamard matrices
+Deterministic MT19937 SignVector sign
+vectors and exact FP64->FP32 Factor Type I / Type II / Sylvester unitary Orthogonal matrices
 bit-for-bit using pure NumPy.
 
-Verified Qwen3.8-27B Paley-Kronecker factorizations (zero padding):
-    48    = 12 * 2^2   (Paley-I H_12  ⊗ H_4)
+Verified Qwen3.8-27B factored orthogonal factorizations (zero padding):
+    48    = 12 * 2^2   (Factor-I H_12  ⊗ H_4)
     1024  =  1 * 2^10  (Sylvester H_1024)
-    5120  = 20 * 2^8   (Paley-I H_20  ⊗ H_256)
-    6144  = 12 * 2^9   (Paley-I H_12  ⊗ H_512)
-    10240 = 20 * 2^9   (Paley-I H_20  ⊗ H_512)
-    12288 = 12 * 2^10  (Paley-I H_12  ⊗ H_1024)
-    17408 = 68 * 2^8   (Paley-I H_68  ⊗ H_256)
+    5120  = 20 * 2^8   (Factor-I H_20  ⊗ H_256)
+    6144  = 12 * 2^9   (Factor-I H_12  ⊗ H_512)
+    10240 = 20 * 2^9   (Factor-I H_20  ⊗ H_512)
+    12288 = 12 * 2^10  (Factor-I H_12  ⊗ H_1024)
+    17408 = 68 * 2^8   (Factor-I H_68  ⊗ H_256)
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ import mlx.core as mx
 import numpy as np
 
 # ==============================================================================
-# Deterministic Coastline Qwen3.8-27B RHT Seeds
+# Deterministic Coastline Qwen3.8-27B Basis Seeds
 # ==============================================================================
 
 BACKBONE_SEED: int = 42
@@ -100,10 +100,10 @@ def _mt19937_randint_0_2(d: int, manual_seed: int) -> np.ndarray:
     return out
 
 
-def sample_rademacher_np(d: int, seed: int) -> np.ndarray:
-    """Return bit-exact FP32 Rademacher sign vector in `{-1.0, +1.0}^d`.
+def sample_sign_vector_np(d: int, seed: int) -> np.ndarray:
+    """Return bit-exact FP32 SignVector sign vector in `{-1.0, +1.0}^d`.
 
-    Takes the `KroneckerRHT1D` `seed` (e.g. `BACKBONE_LEFT_SEED`, `BACKBONE_RIGHT_SEED`,
+    Takes the `KroneckerBasis1D` `seed` (e.g. `BACKBONE_LEFT_SEED`, `BACKBONE_RIGHT_SEED`,
     `EMBED_SEED`, `LM_HEAD_SEED`), derives `manual_seed = seed * 2 + 31` identically to
     deterministic Coastline sign generation, and returns a contiguous
     `float32` NumPy array of shape `(d,)`.
@@ -115,7 +115,7 @@ def sample_rademacher_np(d: int, seed: int) -> np.ndarray:
 
 
 # ==============================================================================
-# 2. Exact Paley-Kronecker Factorization & Unitary Matrix Builders
+# 2. Exact factored orthogonal Factorization & Unitary Matrix Builders
 # ==============================================================================
 
 
@@ -196,7 +196,7 @@ def _poly_mul_mod(
 
 
 def _find_irreducible_poly(r: int, e: int) -> List[int]:
-    """Find the first monic irreducible polynomial of degree `e` over `GF(r)` (matches `hadamard.py`)."""
+    """Find the first monic irreducible polynomial of degree `e` over `GF(r)` (matches `ortho.py`)."""
     def _all_monic(deg: int) -> List[List[int]]:
         out: List[List[int]] = []
         total = r ** deg
@@ -267,8 +267,8 @@ def _build_jacobsthal_matrix_fp64(q: int) -> np.ndarray:
     return q_mat
 
 
-def _classify_paley_order(p: int) -> Optional[str]:
-    """Return `'sylvester'`, `'paley1'`, `'paley2'`, or `None` for order `p`."""
+def _classify_factor_order(p: int) -> Optional[str]:
+    """Return `'sylvester'`, `'factor1'`, `'factor2'`, or `None` for order `p`."""
     if p <= 0:
         return None
     if (p & (p - 1)) == 0:
@@ -277,18 +277,18 @@ def _classify_paley_order(p: int) -> Optional[str]:
         return None
     q1 = p - 1
     if q1 % 4 == 3 and _prime_power_factor(q1) is not None:
-        return "paley1"
+        return "factor1"
     if p % 2 == 0:
         q2 = (p // 2) - 1
         if q2 % 4 == 1 and _prime_power_factor(q2) is not None:
-            return "paley2"
+            return "factor2"
     return None
 
 
-def factor_paley_kronecker(d: int) -> Tuple[int, int]:
+def factor_factored_ortho(d: int) -> Tuple[int, int]:
     """Factor positive integer `d = p * 2^k` matching exact factorizations `d = p * 2^k`.
 
-    Returns `(p, k)` with smallest exact Paley Hadamard order `p` (or `p = 1` for powers of 2).
+    Returns `(p, k)` with smallest exact Factor Orthogonal order `p` (or `p = 1` for powers of 2).
     """
     r, m = _factor_dim(d)
     if r == 1:
@@ -296,8 +296,8 @@ def factor_paley_kronecker(d: int) -> Tuple[int, int]:
 
     for s in range(2, m + 1):
         p_cand = r * (1 << s)
-        kind = _classify_paley_order(p_cand)
-        if kind in ("paley1", "paley2"):
+        kind = _classify_factor_order(p_cand)
+        if kind in ("factor1", "factor2"):
             return (p_cand, m - s)
 
     return (r, m)
@@ -318,15 +318,15 @@ def _build_sylvester_fp64_cached(n: int) -> np.ndarray:
 
 
 @functools.lru_cache(maxsize=None)
-def _build_paley_hadamard_fp64_cached(p: int) -> np.ndarray:
-    kind = _classify_paley_order(p)
+def _build_factor_ortho_fp64_cached(p: int) -> np.ndarray:
+    kind = _classify_factor_order(p)
     if kind is None:
-        raise ValueError(f"Order p={p} is not a Sylvester or Paley Type I/II Hadamard order")
+        raise ValueError(f"Order p={p} is not a Sylvester or Factor Type I/II Orthogonal order")
 
     if kind == "sylvester":
         h = _build_sylvester_fp64_cached(p)
-    elif kind == "paley1":
-        # Paley Type I: q = p - 1 == 3 (mod 4) prime power.
+    elif kind == "factor1":
+        # Factor Type I: q = p - 1 == 3 (mod 4) prime power.
         # Skew-symmetric conference matrix S (S[0, 1:] = +1, S[1:, 0] = -1, Q[i, j] = chi[(i-j)%q]),
         # H_p = I_p + S -> H_p^T != H_p!
         q = p - 1
@@ -337,7 +337,7 @@ def _build_paley_hadamard_fp64_cached(p: int) -> np.ndarray:
         s[1:, 1:] = q_mat
         h = np.eye(p, dtype=np.float64) + s
     else:
-        # Paley Type II: q = p/2 - 1 == 1 (mod 4) prime power.
+        # Factor Type II: q = p/2 - 1 == 1 (mod 4) prime power.
         q = (p // 2) - 1
         q_mat = _build_jacobsthal_matrix_fp64(q)
         m = q + 1
@@ -349,30 +349,30 @@ def _build_paley_hadamard_fp64_cached(p: int) -> np.ndarray:
         b_blk = np.array([[1.0, -1.0], [-1.0, -1.0]], dtype=np.float64)
         h = np.kron(s, a_blk) + np.kron(np.eye(m, dtype=np.float64), b_blk)
 
-    # Exact FP64 orthogonality & +-1 verification (matching hadamard.py)
+    # Exact FP64 orthogonality & +-1 verification (matching ortho.py)
     gram = (h.T @ h) / float(p)
     err = float(np.max(np.abs(gram - np.eye(p, dtype=np.float64))))
     if err >= 1e-5:
-        raise RuntimeError(f"Paley Hadamard orthogonality failed for p={p} ({kind}): err={err:.3e}")
+        raise RuntimeError(f"Factor Orthogonal orthogonality failed for p={p} ({kind}): err={err:.3e}")
     if float(np.max(np.abs(np.abs(h) - 1.0))) >= 1e-12:
         raise RuntimeError(f"Non +-1 entry encountered in H_{p}")
 
     return np.ascontiguousarray(h, dtype=np.float64)
 
 
-def build_paley_unitary_np(p: int) -> np.ndarray:
-    """Build exact FP64->FP32 unitary Paley/Sylvester Hadamard matrix `H_p / sqrt(p)` of shape `(p, p)`.
+def build_factor_unitary_np(p: int) -> np.ndarray:
+    """Build exact FP64->FP32 unitary Factor/Sylvester Orthogonal matrix `H_p / sqrt(p)` of shape `(p, p)`.
 
     Matches exact FP64->FP32 unitary matrices bit-for-bit.
-    Note: Paley Type I matrices (`p in {12, 20, 68, ...}`) are skew-Hadamard (`H_p.T != H_p`).
+    Note: Factor Type I matrices (`p in {12, 20, 68, ...}`) are skew-Orthogonal (`H_p.T != H_p`).
     """
-    h64 = _build_paley_hadamard_fp64_cached(int(p))
+    h64 = _build_factor_ortho_fp64_cached(int(p))
     u = (h64 * (float(p) ** -0.5)).astype(np.float32)
     return np.ascontiguousarray(u, dtype=np.float32)
 
 
 def build_sylvester_unitary_np(n: int) -> np.ndarray:
-    """Build exact FP64->FP32 unitary Sylvester Walsh-Hadamard matrix `H_n / sqrt(n)` of shape `(n, n)`.
+    """Build exact FP64->FP32 unitary Sylvester fast orthogonal matrix `H_n / sqrt(n)` of shape `(n, n)`.
 
     Matches exact FP64->FP32 unitary matrices bit-for-bit.
     """
@@ -594,8 +594,8 @@ _FWHT_FN_BY_M = {
 # ---------------------------------------------------------------------------
 
 @functools.lru_cache(maxsize=None)
-def _get_kernel_rht_48(inverse: bool):
-    """Single-pass TG-resident RHT kernel for d = 48 = 12 * 4 (32 threads/TG)."""
+def _get_kernel_basis_48(inverse: bool):
+    """Single-pass TG-resident Basis kernel for d = 48 = 12 * 4 (32 threads/TG)."""
     if not inverse:
         source = """
             const uint b = threadgroup_position_in_grid.y;
@@ -637,7 +637,7 @@ def _get_kernel_rht_48(inverse: bool):
                 }
             }
         """
-        name = "coastline_rht_fwd_48"
+        name = "coastline_basis_fwd_48"
     else:
         source = """
             const uint b = threadgroup_position_in_grid.y;
@@ -675,7 +675,7 @@ def _get_kernel_rht_48(inverse: bool):
                 }
             }
         """
-        name = "coastline_rht_inv_48"
+        name = "coastline_basis_inv_48"
 
     return mx.fast.metal_kernel(
         name=name,
@@ -688,8 +688,8 @@ def _get_kernel_rht_48(inverse: bool):
 
 
 @functools.lru_cache(maxsize=None)
-def _get_kernel_rht_sylvester(m_pow2: int, inverse: bool):
-    """Single-SIMD-group register-only RHT kernel for pure Sylvester d in {256, 512, 1024}."""
+def _get_kernel_basis_sylvester(m_pow2: int, inverse: bool):
+    """Single-SIMD-group register-only Basis kernel for pure Sylvester d in {256, 512, 1024}."""
     fwht_fn, elems = _FWHT_FN_BY_M[m_pow2]
     if not inverse:
         source = f"""
@@ -712,7 +712,7 @@ def _get_kernel_rht_sylvester(m_pow2: int, inverse: bool):
                 out[row_base + col] = static_cast<T_OUT>(v[i]);
             }}
         """
-        name = f"coastline_rht_fwd_sylv_{m_pow2}"
+        name = f"coastline_basis_fwd_sylv_{m_pow2}"
     else:
         source = f"""
             const uint b = threadgroup_position_in_grid.y;
@@ -734,7 +734,7 @@ def _get_kernel_rht_sylvester(m_pow2: int, inverse: bool):
                 out[row_base + col] = static_cast<T_OUT>(v[i] * signs[col]);
             }}
         """
-        name = f"coastline_rht_inv_sylv_{m_pow2}"
+        name = f"coastline_basis_inv_sylv_{m_pow2}"
 
     return mx.fast.metal_kernel(
         name=name,
@@ -747,8 +747,8 @@ def _get_kernel_rht_sylvester(m_pow2: int, inverse: bool):
 
 
 @functools.lru_cache(maxsize=None)
-def _get_kernel_rht_single_pass(p: int, m_pow2: int, inverse: bool):
-    """Single-pass TG-resident Paley-Kronecker RHT kernel (e.g. d=5120=20*256, d=6144=12*512).
+def _get_kernel_basis_single_pass(p: int, m_pow2: int, inverse: bool):
+    """Single-pass TG-resident factored orthogonal Basis kernel (e.g. d=5120=20*256, d=6144=12*512).
 
     Launches 1 threadgroup of `p * 32` threads (`p` SIMD-groups) per batch row.
     Threadgroup memory: `p * m_pow2 * 4` bytes (20 KB for 5120, 24 KB for 6144 <= 32 KB).
@@ -799,7 +799,7 @@ def _get_kernel_rht_single_pass(p: int, m_pow2: int, inverse: bool):
                 out[row_base + i * 32u + lane] = static_cast<T_OUT>(acc[i]);
             }}
         """
-        name = f"coastline_rht_fwd_p{p}_m{m_pow2}"
+        name = f"coastline_basis_fwd_p{p}_m{m_pow2}"
     else:
         source = f"""
             const uint b = threadgroup_position_in_grid.y;
@@ -840,7 +840,7 @@ def _get_kernel_rht_single_pass(p: int, m_pow2: int, inverse: bool):
                 out[row_base + col] = static_cast<T_OUT>(v[i] * signs[sign_base + col]);
             }}
         """
-        name = f"coastline_rht_inv_p{p}_m{m_pow2}"
+        name = f"coastline_basis_inv_p{p}_m{m_pow2}"
 
     return mx.fast.metal_kernel(
         name=name,
@@ -902,7 +902,7 @@ def _get_kernel_fwht_rows(p: int, m_pow2: int, pre_sign: bool, post_sign: bool):
     )
 
 
-def _choose_paley_rows_per_sg(p: int) -> int:
+def _choose_factor_rows_per_sg(p: int) -> int:
     """Choose output rows per SIMD-group (4 SIMD-groups/TG) to maximize B=1 occupancy."""
     if p == 68:
         # 68 / 16 -> 5 row tiles x 8 col tiles (m=256) = 40 TGs (exact M4 Max 40-core fill)
@@ -921,8 +921,8 @@ def _choose_paley_rows_per_sg(p: int) -> int:
 
 
 @functools.lru_cache(maxsize=None)
-def _get_kernel_paley_matmul(p: int, m_pow2: int, rows_per_sg: int):
-    """L2-resident tiled Paley matmul: out[b, pi, col] = sum_j U_mat[pi, j] * x[b, j, col].
+def _get_kernel_factor_matmul(p: int, m_pow2: int, rows_per_sg: int):
+    """L2-resident tiled Factor matmul: out[b, pi, col] = sum_j U_mat[pi, j] * x[b, j, col].
 
     Threadgroup = (128, 1, 1) = 4 SIMD-groups covering a 32-column tile (`TILE_C = 32`).
     Caches all `p` rows of the 32-column tile in `threadgroup float tg_x[p * 32]`
@@ -992,7 +992,7 @@ def _get_kernel_paley_matmul(p: int, m_pow2: int, rows_per_sg: int):
         }}
     """
     return mx.fast.metal_kernel(
-        name=f"coastline_paley_mm_p{p}_m{m_pow2}_r{rows_per_sg}",
+        name=f"coastline_factor_mm_p{p}_m{m_pow2}_r{rows_per_sg}",
         input_names=["x", "U_mat"],
         output_names=["out"],
         source=source,
@@ -1006,7 +1006,7 @@ def _get_kernel_paley_matmul(p: int, m_pow2: int, rows_per_sg: int):
 # ---------------------------------------------------------------------------
 
 @functools.lru_cache(maxsize=None)
-def _get_kernel_fused_rmsnorm_rht_5120():
+def _get_kernel_fused_rmsnorm_basis_5120():
     """Single-kernel RMSNorm(x, weight_plus_1, eps) -> H_R(5120).apply_last.
 
     640 threads/TG (20 SIMD-groups x 32 lanes), 20.08 KB TG mem, 3 barriers.
@@ -1080,7 +1080,7 @@ def _get_kernel_fused_rmsnorm_rht_5120():
         }
     """
     return mx.fast.metal_kernel(
-        name="coastline_fused_rmsnorm_rht_fwd_5120",
+        name="coastline_fused_rmsnorm_basis_fwd_5120",
         input_names=["x", "weight_plus_1", "eps_buf", "signs", "U_p"],
         output_names=["out"],
         source=source,
@@ -1090,7 +1090,7 @@ def _get_kernel_fused_rmsnorm_rht_5120():
 
 
 @functools.lru_cache(maxsize=None)
-def _get_kernel_fused_rht_inv_res_add_5120():
+def _get_kernel_fused_basis_inv_res_add_5120():
     """Single-kernel residual + H_L(5120).apply_last_inv(y_rot) in FP32 -> out_dtype.
 
     640 threads/TG (20 SIMD-groups x 32 lanes), 20 KB TG mem, 1 barrier.
@@ -1133,7 +1133,7 @@ def _get_kernel_fused_rht_inv_res_add_5120():
         }
     """
     return mx.fast.metal_kernel(
-        name="coastline_fused_rht_inv_res_add_5120",
+        name="coastline_fused_basis_inv_res_add_5120",
         input_names=["y_rot", "residual", "signs", "U_p_T"],
         output_names=["out"],
         source=source,
@@ -1143,8 +1143,8 @@ def _get_kernel_fused_rht_inv_res_add_5120():
 
 
 @functools.lru_cache(maxsize=None)
-def _get_kernel_dual_paley68_matmul_256():
-    """Dual Paley-68 inverse matmul: g1 = U_p_T_L @ gate_rot, u1 = U_p_T_L @ up_rot (FP32).
+def _get_kernel_dual_factor68_matmul_256():
+    """Dual Factor-68 inverse matmul: g1 = U_p_T_L @ gate_rot, u1 = U_p_T_L @ up_rot (FP32).
 
     Reads U_p_T_L once for both projections. Threadgroup = (128, 1, 1) (4 SIMD-groups,
     16 output rows/TG, 32 cols/TG), 17 KB TG mem, 40 TGs/batch row -> 100% M4 Max fill.
@@ -1194,7 +1194,7 @@ def _get_kernel_dual_paley68_matmul_256():
         }
     """
     return mx.fast.metal_kernel(
-        name="coastline_dual_paley68_mm_256",
+        name="coastline_dual_factor68_mm_256",
         input_names=["gate_rot", "up_rot", "U_p_T_L"],
         output_names=["g1", "u1"],
         source=source,
@@ -1262,7 +1262,7 @@ def _get_kernel_fused_fwht256_swiglu_fwht256_68():
 
 _EPS_BUF_CACHE: Dict[float, mx.array] = {}
 _SYLVESTER_MLX_CACHE: Dict[int, mx.array] = {}
-_PALEY_MLX_CACHE: Dict[int, Tuple[mx.array, mx.array]] = {}
+_FACTOR_MLX_CACHE: Dict[int, Tuple[mx.array, mx.array]] = {}
 
 
 def _get_eps_buf(eps: float) -> mx.array:
@@ -1289,14 +1289,14 @@ def _get_sylvester_unitary_mlx(n: int) -> mx.array:
     return mat
 
 
-def _get_paley_unitary_pair_mlx(p: int) -> Tuple[mx.array, mx.array]:
-    pair = _PALEY_MLX_CACHE.get(p)
+def _get_factor_unitary_pair_mlx(p: int) -> Tuple[mx.array, mx.array]:
+    pair = _FACTOR_MLX_CACHE.get(p)
     if pair is None:
-        u_np = np.ascontiguousarray(build_paley_unitary_np(p), dtype=np.float32)
+        u_np = np.ascontiguousarray(build_factor_unitary_np(p), dtype=np.float32)
         u_t_np = np.ascontiguousarray(u_np.T, dtype=np.float32)
         pair = (mx.array(u_np, dtype=mx.float32), mx.array(u_t_np, dtype=mx.float32))
         mx.eval(pair[0], pair[1])
-        _PALEY_MLX_CACHE[p] = pair
+        _FACTOR_MLX_CACHE[p] = pair
     return pair
 
 
@@ -1325,7 +1325,7 @@ def _fwht_unitary_fallback_mlx(y: mx.array, k: int) -> mx.array:
     return v.reshape(orig_shape)
 
 
-def _rht_fallback_mlx(
+def _basis_fallback_mlx(
     x: mx.array,
     p: int,
     k: int,
@@ -1334,7 +1334,7 @@ def _rht_fallback_mlx(
     inverse: bool,
     out_dtype: mx.Dtype,
 ) -> mx.array:
-    """General exact FP32 Paley-Kronecker RHT fallback for arbitrary valid d = p * 2^k."""
+    """General exact FP32 factored orthogonal Basis fallback for arbitrary valid d = p * 2^k."""
     orig_shape = x.shape
     m_pow2 = 1 << k
     y = _ensure_fp32(x)
@@ -1356,10 +1356,10 @@ def _rht_fallback_mlx(
 
 
 # ---------------------------------------------------------------------------
-# Fast Metal dispatch helpers for KroneckerRHT1DMLX
+# Fast Metal dispatch helpers for OrthogonalBasis1DMLX
 # ---------------------------------------------------------------------------
 
-def _dispatch_rht_metal(
+def _dispatch_basis_metal(
     x: mx.array,
     p: int,
     k: int,
@@ -1383,7 +1383,7 @@ def _dispatch_rht_metal(
 
     # 1. Exact single-pass TG-resident kernel for d = 48 (p=12, k=2)
     if p == 12 and m_pow2 == 4 and U_mat is not None:
-        kernel = _get_kernel_rht_48(inverse=inverse)
+        kernel = _get_kernel_basis_48(inverse=inverse)
         (y_2d,) = kernel(
             inputs=[x_2d, signs_f32, _ensure_fp32(U_mat)],
             output_shapes=[(B, 48)],
@@ -1396,7 +1396,7 @@ def _dispatch_rht_metal(
 
     # 2. Pure Sylvester (p == 1, m in {256, 512, 1024}): 0 B TG mem, 0 barriers
     if p == 1 and m_pow2 in _FWHT_FN_BY_M:
-        kernel = _get_kernel_rht_sylvester(m_pow2, inverse=inverse)
+        kernel = _get_kernel_basis_sylvester(m_pow2, inverse=inverse)
         (y_2d,) = kernel(
             inputs=[x_2d, signs_f32],
             output_shapes=[(B, m_pow2)],
@@ -1407,7 +1407,7 @@ def _dispatch_rht_metal(
         )
         return y_2d.reshape(orig_shape)
 
-    # 3. Single-pass TG-resident Paley-Kronecker (d=5120=20*256, d=6144=12*512, etc.)
+    # 3. Single-pass TG-resident factored orthogonal (d=5120=20*256, d=6144=12*512, etc.)
     #    Constraints: p*32 <= 1024 threads/TG and d*4 <= 32768 bytes TG mem.
     if (
         p > 1
@@ -1416,7 +1416,7 @@ def _dispatch_rht_metal(
         and d <= 8192
         and U_mat is not None
     ):
-        kernel = _get_kernel_rht_single_pass(p, m_pow2, inverse=inverse)
+        kernel = _get_kernel_basis_single_pass(p, m_pow2, inverse=inverse)
         tg_x = p * 32
         (y_2d,) = kernel(
             inputs=[x_2d, signs_f32, _ensure_fp32(U_mat)],
@@ -1428,10 +1428,10 @@ def _dispatch_rht_metal(
         )
         return y_2d.reshape(orig_shape)
 
-    # 4. 2-pass L2-resident Paley-Kronecker (d=10240, 12288, 17408, and general p <= 256)
+    # 4. 2-pass L2-resident factored orthogonal (d=10240, 12288, 17408, and general p <= 256)
     if p > 1 and p <= 256 and m_pow2 in _FWHT_FN_BY_M and U_mat is not None:
         u_f32 = _ensure_fp32(U_mat)
-        rows_per_sg = _choose_paley_rows_per_sg(p)
+        rows_per_sg = _choose_factor_rows_per_sg(p)
         rows_per_tg = 4 * rows_per_sg
         num_row_tiles = (p + rows_per_tg - 1) // rows_per_tg
         num_col_tiles = m_pow2 // 32
@@ -1447,8 +1447,8 @@ def _dispatch_rht_metal(
                 threadgroup=(32, 1, 1),
                 template=[("T_IN", x_2d.dtype), ("T_OUT", mx.float32)],
             )
-            # Pass 2: Paley matmul U_p @ mid -> out_dtype
-            k_mm = _get_kernel_paley_matmul(p, m_pow2, rows_per_sg)
+            # Pass 2: Factor matmul U_p @ mid -> out_dtype
+            k_mm = _get_kernel_factor_matmul(p, m_pow2, rows_per_sg)
             (y_2d,) = k_mm(
                 inputs=[mid_2d, u_f32],
                 output_shapes=[(B, d)],
@@ -1459,8 +1459,8 @@ def _dispatch_rht_metal(
             )
             return y_2d.reshape(orig_shape)
         else:
-            # Pass 1: Paley matmul U_p^T @ x -> FP32 intermediate (B, d)
-            k_mm = _get_kernel_paley_matmul(p, m_pow2, rows_per_sg)
+            # Pass 1: Factor matmul U_p^T @ x -> FP32 intermediate (B, d)
+            k_mm = _get_kernel_factor_matmul(p, m_pow2, rows_per_sg)
             (mid_2d,) = k_mm(
                 inputs=[x_2d, u_f32],
                 output_shapes=[(B, d)],
@@ -1481,8 +1481,8 @@ def _dispatch_rht_metal(
             )
             return y_2d.reshape(orig_shape)
 
-    # 5. General fallback for any other valid Paley-Kronecker / Haar dimension
-    return _rht_fallback_mlx(
+    # 5. General fallback for any other valid factored orthogonal / Haar dimension
+    return _basis_fallback_mlx(
         x=x,
         p=p,
         k=k,
@@ -1497,7 +1497,7 @@ def _dispatch_rht_metal(
 # Public Fused Qwen3.8-27B Block Functions
 # ---------------------------------------------------------------------------
 
-def fused_rmsnorm_rht_forward_5120(
+def fused_rmsnorm_basis_forward_5120(
     x: mx.array,
     weight_plus_1: mx.array,
     eps: float,
@@ -1505,7 +1505,7 @@ def fused_rmsnorm_rht_forward_5120(
     U_p: mx.array,
     out_dtype: mx.Dtype | None = None,
 ) -> mx.array:
-    """Fused RMSNorm + Forward Paley-Kronecker RHT for d = 5120 = 20 * 256.
+    """Fused RMSNorm + Forward factored orthogonal Basis for d = 5120 = 20 * 256.
 
     Computes `H_R(5120).apply_last((x / sqrt(mean(x^2) + eps)) * weight_plus_1)`
     in a single 640-thread Metal kernel with FP32 internal accumulation.
@@ -1523,7 +1523,7 @@ def fused_rmsnorm_rht_forward_5120(
         return mx.zeros(orig_shape, dtype=target_dtype)
 
     x_2d = x.reshape(B, 5120)
-    kernel = _get_kernel_fused_rmsnorm_rht_5120()
+    kernel = _get_kernel_fused_rmsnorm_basis_5120()
     (y_2d,) = kernel(
         inputs=[
             x_2d,
@@ -1545,14 +1545,14 @@ def fused_rmsnorm_rht_forward_5120(
     return y_2d.reshape(orig_shape)
 
 
-def fused_rht_inv_residual_add_5120(
+def fused_basis_inv_residual_add_5120(
     y_rot: mx.array,
     residual: mx.array,
     signs: mx.array,
     U_p_T: mx.array,
     out_dtype: mx.Dtype | None = None,
 ) -> mx.array:
-    """Fused Inverse Paley-Kronecker RHT + Residual Add for d = 5120 = 20 * 256.
+    """Fused Inverse factored orthogonal Basis + Residual Add for d = 5120 = 20 * 256.
 
     Computes `residual + H_L(5120).apply_last_inv(y_rot)` in a single 640-thread
     Metal kernel with FP32 internal accumulation.
@@ -1570,7 +1570,7 @@ def fused_rht_inv_residual_add_5120(
 
     y_2d = y_rot.reshape(B, 5120)
     res_2d = residual.reshape(B, 5120)
-    kernel = _get_kernel_fused_rht_inv_res_add_5120()
+    kernel = _get_kernel_fused_basis_inv_res_add_5120()
     (out_2d,) = kernel(
         inputs=[y_2d, res_2d, _ensure_fp32(signs), _ensure_fp32(U_p_T)],
         output_shapes=[(B, 5120)],
@@ -1586,7 +1586,7 @@ def fused_rht_inv_residual_add_5120(
     return out_2d.reshape(orig_shape)
 
 
-def fused_mlp_rht_swiglu_rht_17408(
+def fused_mlp_basis_swiglu_basis_17408(
     gate_rot: mx.array,
     up_rot: mx.array,
     signs_L: mx.array,
@@ -1603,9 +1603,9 @@ def fused_mlp_rht_swiglu_rht_17408(
             * H_L(17408).apply_last_inv(up_rot)
         )
     Pipeline:
-      1. Dual Paley-68 inverse (`U_p_T_L @ gate_rot`, `U_p_T_L @ up_rot`), reading `U_p_T_L` once.
+      1. Dual Factor-68 inverse (`U_p_T_L @ gate_rot`, `U_p_T_L @ up_rot`), reading `U_p_T_L` once.
       2. Fused triple-FWHT-256 + `signs_L` + `SiLU(g) * u` + `signs_R` (0 intermediate writes).
-      3. Paley-68 forward (`U_p_R @ m1`) -> `out_dtype`.
+      3. Factor-68 forward (`U_p_R @ m1`) -> `out_dtype`.
     """
     if gate_rot.shape != up_rot.shape:
         gate_rot, up_rot = mx.broadcast_arrays(gate_rot, up_rot)
@@ -1625,8 +1625,8 @@ def fused_mlp_rht_swiglu_rht_17408(
     uTL_f32 = _ensure_fp32(U_p_T_L)
     uR_f32 = _ensure_fp32(U_p_R)
 
-    # Stage 1: Dual Paley-68 inverse matmul (40 TGs per batch row)
-    k_dual = _get_kernel_dual_paley68_matmul_256()
+    # Stage 1: Dual Factor-68 inverse matmul (40 TGs per batch row)
+    k_dual = _get_kernel_dual_factor68_matmul_256()
     g1, u1 = k_dual(
         inputs=[g_2d, u_2d, uTL_f32],
         output_shapes=[(B, 17408), (B, 17408)],
@@ -1646,9 +1646,9 @@ def fused_mlp_rht_swiglu_rht_17408(
         threadgroup=(32, 1, 1),
     )
 
-    # Stage 3: Paley-68 forward matmul -> out_dtype (40 TGs per batch row)
-    k_paley_fwd = _get_kernel_paley_matmul(68, 256, 4)
-    (out_2d,) = k_paley_fwd(
+    # Stage 3: Factor-68 forward matmul -> out_dtype (40 TGs per batch row)
+    k_factor_fwd = _get_kernel_factor_matmul(68, 256, 4)
+    (out_2d,) = k_factor_fwd(
         inputs=[m1, uR_f32],
         output_shapes=[(B, 17408)],
         output_dtypes=[target_dtype],
@@ -1660,15 +1660,15 @@ def fused_mlp_rht_swiglu_rht_17408(
 
 
 # ---------------------------------------------------------------------------
-# KroneckerRHT1DMLX Class & Singleton Cache Registry
+# OrthogonalBasis1DMLX Class & Singleton Cache Registry
 # ---------------------------------------------------------------------------
 
-class KroneckerRHT1DMLX:
-    """1D exact orthogonal Paley-Kronecker RHT on Apple Silicon Metal / MLX.
+class OrthogonalBasis1DMLX:
+    """1D exact orthogonal factored orthogonal Basis on Apple Silicon Metal / MLX.
 
     Exact mathematical twin of deterministic Coastline sign generation:
-      - `signs` is sampled with `sample_rademacher_np(d, seed)` (which internally
-        derives `manual_seed = seed * 2 + 31`, matching `KroneckerRHT1D.create`).
+      - `signs` is sampled with `sample_sign_vector_np(d, seed)` (which internally
+        derives `manual_seed = seed * 2 + 31`, matching `KroneckerBasis1D.create`).
       - `U_p = H_p / sqrt(p)` and `U_p_T = U_p.T` are pre-materialized contiguous FP32
         arrays when `p > 1`, and `None` when `p == 1` (pure Sylvester).
     """
@@ -1676,15 +1676,15 @@ class KroneckerRHT1DMLX:
     def __init__(self, d: int, seed: int) -> None:
         self.d: int = int(d)
         self.seed: int = int(seed)
-        factored = factor_paley_kronecker(self.d)
+        factored = factor_factored_ortho(self.d)
         self.p: int = int(factored[0])
         self.k: int = int(factored[1])
         self.m_pow2: int = 1 << self.k
 
-        # `sample_rademacher_np(d, seed)` applies `manual_seed = seed * 2 + 31` internally,
+        # `sample_sign_vector_np(d, seed)` applies `manual_seed = seed * 2 + 31` internally,
         # matching deterministic Coastline sign generation bit-for-bit.
         signs_np = np.ascontiguousarray(
-            sample_rademacher_np(self.d, self.seed), dtype=np.float32
+            sample_sign_vector_np(self.d, self.seed), dtype=np.float32
         )
         self.signs: mx.array = mx.array(signs_np, dtype=mx.float32)
         mx.eval(self.signs)
@@ -1693,7 +1693,7 @@ class KroneckerRHT1DMLX:
             self.U_p: mx.array | None = None
             self.U_p_T: mx.array | None = None
         else:
-            self.U_p, self.U_p_T = _get_paley_unitary_pair_mlx(self.p)
+            self.U_p, self.U_p_T = _get_factor_unitary_pair_mlx(self.p)
 
         # Lazily materialized (m_pow2, m_pow2) unitary Sylvester matrix for fallback/inspection
         self._U_m: mx.array | None = None
@@ -1708,7 +1708,7 @@ class KroneckerRHT1DMLX:
     def apply_last(self, x: mx.array, out_dtype: mx.Dtype | None = None) -> mx.array:
         """Compute `x @ H^T` along the last dimension with internal FP32 precision."""
         target_dtype = x.dtype if out_dtype is None else out_dtype
-        return _dispatch_rht_metal(
+        return _dispatch_basis_metal(
             x=x,
             p=self.p,
             k=self.k,
@@ -1721,7 +1721,7 @@ class KroneckerRHT1DMLX:
     def apply_last_inv(self, x: mx.array, out_dtype: mx.Dtype | None = None) -> mx.array:
         """Compute `x @ H` along the last dimension with internal FP32 precision."""
         target_dtype = x.dtype if out_dtype is None else out_dtype
-        return _dispatch_rht_metal(
+        return _dispatch_basis_metal(
             x=x,
             p=self.p,
             k=self.k,
@@ -1732,17 +1732,17 @@ class KroneckerRHT1DMLX:
         )
 
 
-_RHT_REGISTRY: Dict[Tuple[int, int], KroneckerRHT1DMLX] = {}
+_Basis_REGISTRY: Dict[Tuple[int, int], OrthogonalBasis1DMLX] = {}
 
 
-def get_rht(d: int, seed: int) -> KroneckerRHT1DMLX:
-    """Return cached singleton `KroneckerRHT1DMLX` for `(d, seed)`."""
+def get_ortho_basis(d: int, seed: int) -> OrthogonalBasis1DMLX:
+    """Return cached singleton `OrthogonalBasis1DMLX` for `(d, seed)`."""
     key = (int(d), int(seed))
-    rht = _RHT_REGISTRY.get(key)
-    if rht is None:
-        rht = KroneckerRHT1DMLX(key[0], key[1])
-        _RHT_REGISTRY[key] = rht
-    return rht
+    basis = _Basis_REGISTRY.get(key)
+    if basis is None:
+        basis = OrthogonalBasis1DMLX(key[0], key[1])
+        _Basis_REGISTRY[key] = basis
+    return basis
 
 
 __all__ = [
@@ -1751,13 +1751,13 @@ __all__ = [
     "BACKBONE_RIGHT_SEED",
     "EMBED_SEED",
     "LM_HEAD_SEED",
-    "sample_rademacher_np",
-    "factor_paley_kronecker",
-    "build_paley_unitary_np",
+    "sample_sign_vector_np",
+    "factor_factored_ortho",
+    "build_factor_unitary_np",
     "build_sylvester_unitary_np",
-    "KroneckerRHT1DMLX",
-    "get_rht",
-    "fused_rmsnorm_rht_forward_5120",
-    "fused_rht_inv_residual_add_5120",
-    "fused_mlp_rht_swiglu_rht_17408",
+    "OrthogonalBasis1DMLX",
+    "get_ortho_basis",
+    "fused_rmsnorm_basis_forward_5120",
+    "fused_basis_inv_residual_add_5120",
+    "fused_mlp_basis_swiglu_basis_17408",
 ]
