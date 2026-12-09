@@ -146,9 +146,10 @@ class CoastlineEngine:
         self.default_max_tokens = int(default_max_tokens)
 
         # Materialize all model/drafter weights on the owning thread before worker dispatch
-        mx.eval(self.model.parameters())
+        mx.eval(self.model.state)
         if self.drafter is not None:
-            mx.eval(self.drafter.parameters())
+            mx.eval(self.drafter.state)
+        mx.synchronize()
 
         self._gpu_lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")

@@ -416,6 +416,7 @@ class Qwen4GatedResidual(nn.Module):
         self.use_fused_hc = False
         self.use_megakernel_hc = False
         self._eps_mx = mx.array([config.rms_norm_eps], dtype=mx.float32)
+        mx.eval(self._eps_mx)
         self.basis_8192_r = get_qwen4_basis(self.hc_hidden_size, BACKBONE_RIGHT_SEED)
         self.basis_8192_l = get_qwen4_basis(self.hc_hidden_size, BACKBONE_LEFT_SEED)
         self.basis_256_l = get_qwen4_basis(int(config.hc_lowrank), BACKBONE_LEFT_SEED)
@@ -494,6 +495,7 @@ class Qwen4Q4_0EngramTable:
             tensors = mx.load(str(self.path))
             self.q_packed_mx = tensors["q_packed"]
             self.scales_mx = tensors["scales"]
+            mx.eval(self.q_packed_mx, self.scales_mx)
         else:
             # Parse safetensors header and create zero-copy numpy memmap (0 bytes in Metal buffer tables!)
             with open(self.path, "rb") as f:
@@ -746,6 +748,7 @@ class Qwen4GatedDeltaNet(nn.Module):
             w = mx.moveaxis(w, 2, 1)
         self.conv_weight = mx.contiguous(w.astype(mx.bfloat16))
         self._conv_weight_2d = mx.contiguous(self.conv_weight[:, :, 0])
+        mx.eval(self.conv_weight, self._conv_weight_2d)
 
     def __call__(
         self,
@@ -1748,10 +1751,11 @@ def load_coastline_qwen4(
         moe.moe_lut_mode = str(eff_moe_lm)
         moe.moe_down_variant = str(moe_down_variant)
 
-    # Clear unused weights if max_layers < 40
+    # Clear unused weights if max_layers < 40 and materialize all arrays on owning thread
     weights.clear()
     gc.collect()
-    mx.eval(model.parameters())
+    mx.eval(model.state)
+    mx.synchronize()
 
     load_sec = time.perf_counter() - t0
     active_gb = round(mx.get_active_memory() / 1e9, 3)
