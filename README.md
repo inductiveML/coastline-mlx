@@ -3,7 +3,7 @@
 Native Apple Silicon MLX + Metal inference runtime and OpenAI-compatible server for ultra-compressed **`Qwen4-35B-A3B`** (`22.06 GB`, **`59.4 tok/s`**) and **`Qwen3.8-27B`** (`5.94 GB`, **`41–48 tok/s`**) — built by **[inductive.ml](https://inductive.ml)**.
 
 - **Supported Models (Auto-Detected from `config.json`):**
-  - **`Qwen4-35B-A3B` (`22.06 GB` total / `10.54 GB` active GPU weights, `2.41 bpw`):** Runs at **`59.4 tok/s`** decode / **`753 tok/s`** prefill on M4 Max (`22.2 GB` unified RAM), or **`35.9 tok/s`** in just **`10.7 GB` active Metal RAM** via `--engram-mode cpu_mmap` (automatically selected on `16–32 GB` Macs).
+  - **`Qwen4-35B-A3B` (`22.06 GB` total / `10.54 GB` active GPU weights, `2.41 bpw`):** Runs at **`59.4 tok/s`** decode / **`753 tok/s`** prefill on M4 Max (`22.2 GB` unified RAM), **`40.0 tok/s`** in just **`10.59 GB` active Metal RAM** with direct NVMe SSD streaming (`--engram-mode ssd_stream`, zero OS page-cache bloat via `F_NOCACHE` — auto-selected on `16 GB` Macs), or `35.9 tok/s` via `--engram-mode cpu_mmap` (auto-selected on `24–32 GB` Macs).
   - **`Qwen3.8-27B` (`5.94 GB`, `1.767 bpw`):** [`inductiveML/Coastline-Qwen3.8-27B-1.77bit`](https://huggingface.co/inductiveML/Coastline-Qwen3.8-27B-1.77bit) — runs at **`41–48 tok/s`** with lossless native Multi-Token Prediction (MTP) speculative decoding in **`6.44 GB`** active Metal RAM.
 - **Zero PyTorch dependency:** Pure Apple Silicon MLX + custom Metal kernels (`mlx`, `mlx-lm`, `fastapi`, `uvicorn`).
 - **Drop-in OpenAI-compatible server:** Works directly with the OpenAI Python SDK, Open WebUI, Cursor, Cline, Jan, and `curl`.
@@ -69,7 +69,8 @@ for chunk in stream:
 | Mode | Prompt Processing (`pp512`) | Sustained Decode (`tg256`) | Active Metal RAM | Peak Metal RAM | Target Hardware |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`--engram-mode metal_nocopy`** *(auto on `≥ 36 GB`)* | **`753.0 tok/s`** | **`59.4 tok/s`** | `22.18 GB` | `23.80 GB` | `36–128 GB` Macs |
-| **`--engram-mode cpu_mmap`** *(auto on `≤ 32 GB`)* | `680+ tok/s` | **`35.9 tok/s`** | **`10.72 GB`** | **`11.92 GB`** | `16–32 GB` Macs |
+| **`--engram-mode cpu_mmap`** *(auto on `20–35 GB`)* | `680+ tok/s` | `35.9 tok/s` | **`10.72 GB`** | **`11.92 GB`** | `24–32 GB` Macs |
+| **`--engram-mode ssd_stream`** *(auto on `≤ 18 GB`)* | **`416.3 tok/s`** | **`40.0 tok/s`** | **`10.59 GB`** | **`11.52 GB`** | **`16 GB` Macs** *(zero OS page-cache bloat)* |
 
 ### `Qwen3.8-27B` (`5.941 GB` full-model checkpoint)
 
@@ -90,7 +91,7 @@ for chunk in stream:
 | `coastline bench <model> [--pp-len 512] [--tg-len 128]` | Run prompt processing, 3-domain decode throughput, and Metal memory benchmark |
 
 Key flags:
-- `--engram-mode {auto,metal_nocopy,cpu_mmap}`: Selects Layer-2 Engram backing for `Qwen4-35B-A3B` (`auto` chooses `metal_nocopy` on `≥ 36 GiB` Macs and `cpu_mmap` on `≤ 32 GiB` Macs).
+- `--engram-mode {auto,metal_nocopy,cpu_mmap,ssd_stream}`: Selects Layer-2 Engram backing for `Qwen4-35B-A3B` (`auto` chooses `metal_nocopy` on `≥ 36 GiB` Macs, `cpu_mmap` on `20–35 GiB` Macs, and `ssd_stream` with `F_NOCACHE` direct NVMe streaming on `≤ 18 GiB` Macs).
 - `--no-mtp`: Disable speculative drafting for `Qwen3.8-27B` standalone `6.24 GB` active RAM decode.
 - `--enable-thinking` / `--no-thinking`: Toggle thinking mode on chat templates that support it.
 

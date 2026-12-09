@@ -45,8 +45,8 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
         "--engram-mode",
         type=str,
         default="auto",
-        choices=["auto", "metal_nocopy", "cpu_mmap"],
-        help="Qwen4 Layer-2 Engram memory mode: auto (>=36 GiB -> metal_nocopy, <=32 GiB -> cpu_mmap)",
+        choices=["auto", "metal_nocopy", "cpu_mmap", "ssd_stream"],
+        help="Qwen4 Layer-2 Engram backing: auto (>=36G metal_nocopy, 20-35G cpu_mmap, <=18G ssd_stream)",
     )
     p.add_argument(
         "--mtp",

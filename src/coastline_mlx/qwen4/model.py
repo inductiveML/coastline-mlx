@@ -9,6 +9,7 @@ Hybrid 40-layer architecture:
 
 from __future__ import annotations
 
+import fcntl
 import gc
 import inspect
 import json
@@ -480,16 +481,26 @@ def _shift_right_ignore_eos_np(token_ids: np.ndarray, shift: int, eos_id: int) -
 
 
 class Qwen4Q4_0EngramTable:
-    """Zero-duplication Q4_0 Layer-2 Engram backing store (`metal_nocopy` or `cpu_mmap`)."""
+    """Zero-duplication Q4_0 Layer-2 Engram backing store (`metal_nocopy`, `cpu_mmap`, or `ssd_stream`)."""
+
+    _SSD_CACHE_SLOTS = 65536  # 65536 * 72 B = 4.7 MB fixed direct-mapped hot-row cache
 
     def __init__(self, safetensors_path: str | Path, mode: str = "cpu_mmap") -> None:
         self.path = Path(safetensors_path)
         self.mode = str(mode)
-        assert self.mode in ("cpu_mmap", "metal_nocopy")
+        assert self.mode in ("cpu_mmap", "metal_nocopy", "ssd_stream")
         self.q_packed_mx: Optional[mx.array] = None
         self.scales_mx: Optional[mx.array] = None
         self.q_packed_mm: Optional[np.memmap] = None
         self.scales_mm: Optional[np.memmap] = None
+        self._ssd_fd: Optional[int] = None
+        self._qp_offset: int = 0
+        self._sc_offset: int = 0
+        self._qp_row_bytes: int = 64
+        self._sc_row_bytes: int = 8
+        self._cache_keys: Optional[np.ndarray] = None
+        self._cache_qp: Optional[np.ndarray] = None
+        self._cache_sc: Optional[np.ndarray] = None
 
         if self.mode == "metal_nocopy":
             tensors = mx.load(str(self.path))
@@ -497,27 +508,116 @@ class Qwen4Q4_0EngramTable:
             self.scales_mx = tensors["scales"]
             mx.eval(self.q_packed_mx, self.scales_mx)
         else:
-            # Parse safetensors header and create zero-copy numpy memmap (0 bytes in Metal buffer tables!)
+            # Parse safetensors header (0 bytes in Metal buffer tables!)
             with open(self.path, "rb") as f:
                 hdr_len = int.from_bytes(f.read(8), "little")
                 hdr = json.loads(f.read(hdr_len).decode("utf-8"))
             data_offset = 8 + hdr_len
             qp_info = hdr["q_packed"]
             sc_info = hdr["scales"]
-            self.q_packed_mm = np.memmap(
-                self.path,
-                dtype=np.uint8,
-                mode="r",
-                offset=data_offset + int(qp_info["data_offsets"][0]),
-                shape=tuple(qp_info["shape"]),
-            )
-            self.scales_mm = np.memmap(
-                self.path,
-                dtype=np.float16,
-                mode="r",
-                offset=data_offset + int(sc_info["data_offsets"][0]),
-                shape=tuple(sc_info["shape"]),
-            )
+            self._qp_offset = data_offset + int(qp_info["data_offsets"][0])
+            self._sc_offset = data_offset + int(sc_info["data_offsets"][0])
+
+            if self.mode == "cpu_mmap":
+                self.q_packed_mm = np.memmap(
+                    self.path,
+                    dtype=np.uint8,
+                    mode="r",
+                    offset=self._qp_offset,
+                    shape=tuple(qp_info["shape"]),
+                )
+                self.scales_mm = np.memmap(
+                    self.path,
+                    dtype=np.float16,
+                    mode="r",
+                    offset=self._sc_offset,
+                    shape=tuple(sc_info["shape"]),
+                )
+            else:
+                # Direct NVMe SSD streaming with F_NOCACHE (0 GB OS page-cache bloat on 16 GB Macs!)
+                fd = os.open(str(self.path), os.O_RDONLY)
+                if hasattr(fcntl, "F_NOCACHE"):
+                    try:
+                        fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+                    except OSError:
+                        pass
+                if hasattr(fcntl, "F_RDAHEAD"):
+                    try:
+                        fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
+                    except OSError:
+                        pass
+                self._ssd_fd = fd
+                self._cache_keys = np.full(self._SSD_CACHE_SLOTS, -1, dtype=np.int64)
+                self._cache_qp = np.empty((self._SSD_CACHE_SLOTS, 4, 16), dtype=np.uint8)
+                self._cache_sc = np.empty((self._SSD_CACHE_SLOTS, 4), dtype=np.float16)
+
+    def close(self) -> None:
+        if self._ssd_fd is not None:
+            try:
+                os.close(self._ssd_fd)
+            except OSError:
+                pass
+            self._ssd_fd = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _read_ssd_rows(self, flat_idx: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        assert (
+            self._ssd_fd is not None
+            and self._cache_keys is not None
+            and self._cache_qp is not None
+            and self._cache_sc is not None
+        )
+        n = int(flat_idx.shape[0])
+        mask = self._SSD_CACHE_SLOTS - 1
+        slots = flat_idx & mask
+        hits = self._cache_keys[slots] == flat_idx
+
+        if not bool(np.all(hits)):
+            miss_rows = np.unique(flat_idx[~hits])
+            fd = self._ssd_fd
+            qp_base = self._qp_offset
+            sc_base = self._sc_offset
+            qp_rb = self._qp_row_bytes
+            sc_rb = self._sc_row_bytes
+            ck = self._cache_keys
+            cqp = self._cache_qp
+            csc = self._cache_sc
+            rows_list = miss_rows.tolist()
+
+            if len(rows_list) > 32:
+                # Prefill path: saturate NVMe queue depth with 8 concurrent pread workers
+                from concurrent.futures import ThreadPoolExecutor
+
+                n_workers = 8
+                chunks = [rows_list[i::n_workers] for i in range(n_workers)]
+
+                def _fetch_chunk(chunk: List[int]) -> List[Tuple[int, bytes, bytes]]:
+                    out = []
+                    for r in chunk:
+                        out.append((r, os.pread(fd, qp_rb, qp_base + r * qp_rb), os.pread(fd, sc_rb, sc_base + r * sc_rb)))
+                    return out
+
+                with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                    for batch in ex.map(_fetch_chunk, chunks):
+                        for r, q_buf, s_buf in batch:
+                            sl = r & mask
+                            cqp[sl] = np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16)
+                            csc[sl] = np.frombuffer(s_buf, dtype=np.float16)
+                            ck[sl] = r
+            else:
+                for r in rows_list:
+                    sl = r & mask
+                    q_buf = os.pread(fd, qp_rb, qp_base + r * qp_rb)
+                    s_buf = os.pread(fd, sc_rb, sc_base + r * sc_rb)
+                    cqp[sl] = np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16)
+                    csc[sl] = np.frombuffer(s_buf, dtype=np.float16)
+                    ck[sl] = r
+
+        p_sel = np.ascontiguousarray(self._cache_qp[slots])  # (N, 4, 16) uint8
+        s_sel = np.ascontiguousarray(self._cache_sc[slots])  # (N, 4) fp16
+        return p_sel, s_sel
 
     def gather(self, indices_np: np.ndarray) -> mx.array:
         """Gather `(B, T, 16)` int64 row indices -> `(B, T, 2048)` BF16."""
@@ -528,16 +628,18 @@ class Qwen4Q4_0EngramTable:
             idx_mx = mx.array(flat_idx.astype(np.uint32))
             y = q4_0_engram_gather_mlx(self.q_packed_mx, self.scales_mx, idx_mx, out_dtype=mx.bfloat16)
             return y.reshape(*orig_shape[:-1], orig_shape[-1] * 128)
-        else:
+        elif self.mode == "cpu_mmap":
             assert self.q_packed_mm is not None and self.scales_mm is not None
             p_sel = np.ascontiguousarray(self.q_packed_mm[flat_idx])  # (N, 4, 16) uint8
             s_sel = np.ascontiguousarray(self.scales_mm[flat_idx])    # (N, 4) fp16
-            # Fast vectorized CPU dequant (for T=1, N=16 rows = 1,152 bytes -> ~5 us!)
-            lo = (p_sel & 0x0F).astype(np.int16) - 8
-            hi = (p_sel >> 4).astype(np.int16) - 8
-            q_int = np.stack((lo, hi), axis=-1).reshape(-1, 4, 32)
-            y_f32 = q_int.astype(np.float32) * s_sel.astype(np.float32)[..., None]
-            return mx.array(y_f32.reshape(*orig_shape[:-1], orig_shape[-1] * 128)).astype(mx.bfloat16)
+        else:
+            p_sel, s_sel = self._read_ssd_rows(flat_idx)
+        # Fast vectorized CPU dequant (for T=1, N=16 rows = 1,152 bytes -> ~5 us!)
+        lo = (p_sel & 0x0F).astype(np.int16) - 8
+        hi = (p_sel >> 4).astype(np.int16) - 8
+        q_int = np.stack((lo, hi), axis=-1).reshape(-1, 4, 32)
+        y_f32 = q_int.astype(np.float32) * s_sel.astype(np.float32)[..., None]
+        return mx.array(y_f32.reshape(*orig_shape[:-1], orig_shape[-1] * 128)).astype(mx.bfloat16)
 
 
 class Qwen4PLELayer(nn.Module):
@@ -1499,13 +1601,20 @@ def get_host_memory_gib() -> float:
 
 
 def resolve_engram_mode(engram_mode: str = "auto") -> str:
-    """Resolve `auto` -> `metal_nocopy` (>= 36 GiB RAM) or `cpu_mmap` (<= 32 GiB RAM)."""
+    """Resolve `auto` -> `metal_nocopy` (>=36 GiB), `cpu_mmap` (20-35 GiB), or `ssd_stream` (<=18 GiB)."""
     mode = str(engram_mode).lower().strip()
-    if mode in ("metal_nocopy", "cpu_mmap"):
+    if mode in ("metal_nocopy", "cpu_mmap", "ssd_stream"):
         return mode
     if mode != "auto":
-        raise ValueError(f"Unsupported engram_mode={engram_mode!r}; expected 'auto', 'metal_nocopy', or 'cpu_mmap'")
-    return "metal_nocopy" if get_host_memory_gib() >= 36.0 else "cpu_mmap"
+        raise ValueError(
+            f"Unsupported engram_mode={engram_mode!r}; expected 'auto', 'metal_nocopy', 'cpu_mmap', or 'ssd_stream'"
+        )
+    ram_gib = get_host_memory_gib()
+    if ram_gib >= 36.0:
+        return "metal_nocopy"
+    if ram_gib >= 20.0:
+        return "cpu_mmap"
+    return "ssd_stream"
 
 
 def resolve_qwen4_weight_paths(

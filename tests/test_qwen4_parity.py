@@ -239,5 +239,36 @@ def test_arch_detection_and_engram_mode_auto(tmp_path: Path) -> None:
         assert resolve_engram_mode("auto") == "metal_nocopy"
     with mock.patch("coastline_mlx.qwen4.model.get_host_memory_gib", return_value=24.0):
         assert resolve_engram_mode("auto") == "cpu_mmap"
+    with mock.patch("coastline_mlx.qwen4.model.get_host_memory_gib", return_value=16.0):
+        assert resolve_engram_mode("auto") == "ssd_stream"
     assert resolve_engram_mode("cpu_mmap") == "cpu_mmap"
     assert resolve_engram_mode("metal_nocopy") == "metal_nocopy"
+    assert resolve_engram_mode("ssd_stream") == "ssd_stream"
+
+
+def test_engram_ssd_stream_bit_exact_parity(tmp_path: Path) -> None:
+    from safetensors.numpy import save_file
+    from coastline_mlx.qwen4.model import Qwen4Q4_0EngramTable
+
+    rng = np.random.default_rng(123)
+    n_rows = 256
+    q_packed = rng.integers(0, 256, size=(n_rows, 4, 16), dtype=np.uint8)
+    scales = (0.02 + np.abs(rng.standard_normal((n_rows, 4)))).astype(np.float16)
+    st_path = tmp_path / "engram_test.safetensors"
+    save_file({"q_packed": q_packed, "scales": scales}, str(st_path))
+
+    tbl_metal = Qwen4Q4_0EngramTable(st_path, mode="metal_nocopy")
+    tbl_mmap = Qwen4Q4_0EngramTable(st_path, mode="cpu_mmap")
+    tbl_ssd = Qwen4Q4_0EngramTable(st_path, mode="ssd_stream")
+    try:
+        idx = np.array([[[0, 7, 15, 31, 63, 127, 255, 7, 0, 12, 34, 56, 78, 90, 111, 222]]], dtype=np.int64)
+        y_metal = tbl_metal.gather(idx)
+        y_mmap = tbl_mmap.gather(idx)
+        y_ssd1 = tbl_ssd.gather(idx)  # cold SSD pread
+        y_ssd2 = tbl_ssd.gather(idx)  # warm 4.7 MB cache hit
+        mx.eval(y_metal, y_mmap, y_ssd1, y_ssd2)
+        assert float(mx.max(mx.abs(y_mmap.astype(mx.float32) - y_ssd1.astype(mx.float32))).item()) == 0.0
+        assert float(mx.max(mx.abs(y_ssd1.astype(mx.float32) - y_ssd2.astype(mx.float32))).item()) == 0.0
+        assert float(mx.max(mx.abs(y_metal.astype(mx.float32) - y_ssd1.astype(mx.float32))).item()) == 0.0
+    finally:
+        tbl_ssd.close()
