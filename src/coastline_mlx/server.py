@@ -17,6 +17,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from coastline_mlx.inkling2 import (
+    CoastlineInkling2Drafter,
+    CoastlineInkling2Model,
+    Inkling2SpecStats,
+    speculative_stream_generate_inkling2,
+    stream_generate_inkling2,
+)
 from coastline_mlx.model import CoastlineQwen38Model
 from coastline_mlx.mtp import (
     CoastlineMTPDrafter,
@@ -24,6 +31,45 @@ from coastline_mlx.mtp import (
     speculative_stream_generate,
     stream_generate_tokens,
 )
+
+
+def _normalize_reasoning_effort(
+    effort: Optional[str], enable_thinking: Optional[bool]
+) -> Optional[str]:
+    if effort is not None:
+        key = str(effort).strip().lower()
+        if key in ("off", "none", "0", "false"):
+            return "none"
+        return key
+    if enable_thinking is False:
+        return "none"
+    if enable_thinking is True:
+        return "high"
+    return None
+
+
+def _decode_inkling2_display(tokenizer: Any, token_ids: List[int]) -> str:
+    """Decode Inkling-2-Mini token stream into clean display text with `<think>...</think>` tags."""
+    raw = tokenizer.decode(token_ids, skip_special_tokens=False)
+    # Trim any incomplete special tag at the tail during streaming
+    last_open = raw.rfind("<|")
+    if last_open != -1 and raw.find("|>", last_open) == -1:
+        raw = raw[:last_open]
+    has_think = "<|content_thinking|>" in raw
+    out = raw.replace("<|message_model|><|content_thinking|>", "<think>\n")
+    out = out.replace("<|content_thinking|>", "<think>\n")
+    if has_think:
+        out = out.replace("<|end_message|><|message_model|><|content_text|>", "\n</think>\n\n")
+        out = out.replace("<|end_message|><|content_text|>", "\n</think>\n\n")
+    out = out.replace("<|message_model|><|content_text|>", "")
+    for tag in (
+        "<|message_model|>",
+        "<|content_text|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    ):
+        out = out.replace(tag, "")
+    return out
 
 
 def _get_active_memory_gb() -> float:
@@ -61,6 +107,7 @@ class ChatCompletionRequest(BaseModel):
     stream_options: Optional[StreamOptions] = None
     seed: Optional[int] = None
     enable_thinking: Optional[bool] = None
+    reasoning_effort: Optional[str] = None
 
 
 class CompletionRequest(BaseModel):
@@ -75,6 +122,7 @@ class CompletionRequest(BaseModel):
     stream_options: Optional[StreamOptions] = None
     seed: Optional[int] = None
     enable_thinking: Optional[bool] = None
+    reasoning_effort: Optional[str] = None
 
 
 # ==============================================================================
@@ -116,12 +164,13 @@ class CoastlineEngine:
 
     def __init__(
         self,
-        model: CoastlineQwen38Model,
+        model: Any,
         tokenizer: Any,
         eos_token_ids: Set[int],
         *,
         model_id: str,
-        drafter: Optional[CoastlineMTPDrafter] = None,
+        drafter: Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter]] = None,
+        speculative_mode: str = "auto",
         mtp_steps: int = 5,
         mtp_shortlist: int = 32768,
         mtp_dynamic: str = "fixed",
@@ -132,6 +181,8 @@ class CoastlineEngine:
     ) -> None:
         self.model = model
         self.drafter = drafter
+        self.speculative_mode = str(speculative_mode).lower()
+        self.is_inkling2 = isinstance(model, CoastlineInkling2Model)
         self.tokenizer = tokenizer
         self.eos_token_ids = set(eos_token_ids)
         self.model_id = str(model_id)
@@ -159,18 +210,24 @@ class CoastlineEngine:
         messages: Sequence[ChatMessage],
         *,
         enable_thinking: Optional[bool] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> str:
         norm = [{"role": m.role, "content": _extract_message_text(m.content)} for m in messages]
         if hasattr(self.tokenizer, "apply_chat_template") and getattr(
             self.tokenizer, "chat_template", None
         ):
             kwargs: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
-            if enable_thinking is not None:
+            if self.is_inkling2:
+                eff = _normalize_reasoning_effort(reasoning_effort, enable_thinking)
+                if eff is not None:
+                    kwargs["reasoning_effort"] = eff
+            elif enable_thinking is not None:
                 kwargs["enable_thinking"] = bool(enable_thinking)
             try:
                 return self.tokenizer.apply_chat_template(norm, **kwargs)
             except TypeError:
                 kwargs.pop("enable_thinking", None)
+                kwargs.pop("reasoning_effort", None)
                 return self.tokenizer.apply_chat_template(norm, **kwargs)
         # Clean fallback for custom/minimal tokenizers without a chat template
         lines = [f"{m['role']}: {m['content']}" for m in norm]
@@ -202,9 +259,36 @@ class CoastlineEngine:
             mx.random.seed(int(seed))
 
         prompt_len = len(prompt_ids)
-        if self.drafter is not None:
+        if self.is_inkling2:
+            if isinstance(self.drafter, CoastlineInkling2Drafter):
+                istats = Inkling2SpecStats()
+                k_d = min(max(int(self.mtp_steps), 1), 7) if self.mtp_steps != 5 else 4
+                step_iter: Any = speculative_stream_generate_inkling2(
+                    self.model,
+                    self.drafter,
+                    prompt_ids,
+                    max_tokens=max_tokens,
+                    k_draft=k_d,
+                    temp=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    eos_token_ids=self.eos_token_ids,
+                    adaptive_gate=(self.speculative_mode == "auto"),
+                    stats_out=istats,
+                )
+            else:
+                step_iter = stream_generate_inkling2(
+                    self.model,
+                    prompt_ids,
+                    max_tokens=max_tokens,
+                    temp=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    eos_token_ids=self.eos_token_ids,
+                )
+        elif self.drafter is not None:
             stats = SpeculativeStats()
-            step_iter: Any = speculative_stream_generate(
+            step_iter = speculative_stream_generate(
                 self.model,
                 self.drafter,
                 prompt_ids,
@@ -247,7 +331,11 @@ class CoastlineEngine:
                 break
 
             generated_ids.append(int(step.token))
-            decoded = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+            decoded = (
+                _decode_inkling2_display(self.tokenizer, generated_ids)
+                if self.is_inkling2
+                else self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+            )
 
             # Check stop strings across any unemitted tail
             if stop_strings:
@@ -288,7 +376,11 @@ class CoastlineEngine:
 
         # Flush any buffered tail characters at completion
         if generated_ids:
-            decoded_final = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+            decoded_final = (
+                _decode_inkling2_display(self.tokenizer, generated_ids)
+                if self.is_inkling2
+                else self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+            )
             tail = decoded_final[emitted_len:]
         else:
             tail = ""
@@ -403,7 +495,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
     """Create the OpenAI-compatible FastAPI app bound to `engine`."""
     app = FastAPI(
         title="Coastline MLX Server",
-        version="0.2.0",
+        version="0.3.0",
         description="OpenAI-compatible Apple Silicon MLX inference server by inductive.ml",
     )
     app.add_middleware(
@@ -444,7 +536,9 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
             raise HTTPException(status_code=400, detail="messages must be non-empty")
 
         prompt_text = engine.format_chat_prompt(
-            req.messages, enable_thinking=req.enable_thinking
+            req.messages,
+            enable_thinking=req.enable_thinking,
+            reasoning_effort=req.reasoning_effort,
         )
         prompt_ids = engine.encode_prompt(prompt_text)
         max_tokens = (

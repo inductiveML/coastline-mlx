@@ -6,6 +6,13 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional, Set, Tuple, Union
 
+from coastline_mlx.inkling2 import (
+    CoastlineInkling2Drafter,
+    CoastlineInkling2Model,
+    load_coastline_inkling2,
+    load_coastline_inkling2_drafter,
+    resolve_inkling2_weight_path,
+)
 from coastline_mlx.model import (
     CoastlineQwen38Model,
     _resolve_safetensors_path,
@@ -20,6 +27,7 @@ from coastline_mlx.qwen4.model import (
 
 DEFAULT_MODEL_ID: str = "inductiveML/Coastline-Qwen3.8-27B-1.77bit"
 DEFAULT_QWEN4_MODEL_ID: str = "inductiveML/Coastline-Qwen4-35B-A3B-2.41bit"
+DEFAULT_INKLING2_MODEL_ID: str = "inductiveML/Coastline-Inkling-2-Mini-1.69bit"
 DEFAULT_MTP_MODEL_ID: str = "mlx-community/Qwen3.8-27B-MTP-4bit"
 
 
@@ -46,7 +54,7 @@ def resolve_model_dir(model_path_or_id: str | Path) -> Path:
 
 
 def detect_model_arch(model_dir: str | Path) -> str:
-    """Detect model architecture (`qwen4_moe` or `qwen38`) from `config.json`."""
+    """Detect model architecture (`inkling2_loop`, `qwen4_moe`, or `qwen38`) from `config.json`."""
     cfg_path = Path(model_dir) / "config.json"
     if not cfg_path.is_file():
         return "qwen38"
@@ -54,6 +62,8 @@ def detect_model_arch(model_dir: str | Path) -> str:
     model_type = str(data.get("model_type", "")).lower()
     text_type = str(data.get("text_config", {}).get("model_type", "")).lower()
     archs = " ".join(str(a) for a in data.get("architectures", [])).lower()
+    if "inkling2" in model_type or "inkling2" in text_type or "inkling2" in archs:
+        return "inkling2_loop"
     if "qwen4" in model_type or "qwen4" in text_type or "qwen4" in archs:
         return "qwen4_moe"
     return "qwen38"
@@ -65,16 +75,35 @@ def resolve_weights_path(
 ) -> Path:
     """Auto-detect decoder `.safetensors` inside `model_dir`."""
     mdir = Path(model_dir)
-    if detect_model_arch(mdir) == "qwen4_moe":
+    arch = detect_model_arch(mdir)
+    if arch == "inkling2_loop":
+        return resolve_inkling2_weight_path(mdir, safetensors_path=safetensors_path)
+    if arch == "qwen4_moe":
         dec_path, _ = resolve_qwen4_weight_paths(mdir, safetensors_path=safetensors_path)
         return dec_path
     return _resolve_safetensors_path(mdir, safetensors_path)
 
 
+def _find_inkling2_speculator_path(
+    model_dir: Path,
+    override: Optional[str | Path] = None,
+) -> Optional[Path]:
+    if override is not None:
+        p = Path(override).expanduser()
+        if p.exists():
+            return p.resolve()
+        return resolve_model_dir(override)
+    cands = [
+        f for f in sorted(model_dir.glob("*.safetensors"))
+        if any(k in f.name.lower() for k in ("speculator", "dspark", "mtp"))
+    ]
+    return cands[0] if cands else None
+
+
 def load_eos_token_ids(
     model_dir: Path,
     tokenizer: Any,
-    model: Union[CoastlineQwen38Model, CoastlineQwen4Model],
+    model: Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model],
 ) -> Set[int]:
     """Collect all EOS / stop token IDs from generation_config, config, and tokenizer."""
     eos: Set[int] = set()
@@ -96,8 +125,8 @@ def load_eos_token_ids(
     tok_eos = getattr(tokenizer, "eos_token_id", None)
     if isinstance(tok_eos, int):
         eos.add(tok_eos)
-    # Also include standard chat-template stop token if present in vocab
-    for tok_str in ("<|im_end|>", "<|endoftext|>"):
+    # Also include standard chat-template stop tokens if present in vocab
+    for tok_str in ("<|im_end|>", "<|endoftext|>", "<|content_model_end_sampling|>"):
         if hasattr(tokenizer, "convert_tokens_to_ids"):
             tid = tokenizer.convert_tokens_to_ids(tok_str)
             if isinstance(tid, int) and tid >= 0:
@@ -110,6 +139,7 @@ def load_model_and_tokenizer(
     *,
     safetensors_path: Optional[str | Path] = None,
     use_mtp: bool = True,
+    speculative: str = "auto",
     mtp_model: Optional[str | Path] = None,
     repack_mode: str = "soa",
     use_dual_gemv: bool = True,
@@ -117,21 +147,37 @@ def load_model_and_tokenizer(
     use_megakernel: bool = True,
     verbose: bool = True,
 ) -> Tuple[
-    Union[CoastlineQwen38Model, CoastlineQwen4Model],
-    Optional[CoastlineMTPDrafter],
+    Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model],
+    Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter]],
     Any,
     Set[int],
     Dict[str, Any],
     Path,
 ]:
-    """Auto-detect architecture and load model, optional MTP drafter, and tokenizer."""
+    """Auto-detect architecture and load model, optional speculator/MTP drafter, and tokenizer."""
     from transformers import AutoTokenizer
 
     model_dir = resolve_model_dir(model_path_or_id)
     arch = detect_model_arch(model_dir)
+    spec_mode = "off" if (not use_mtp or str(speculative).lower() == "off") else str(speculative).lower()
 
-    drafter: Optional[CoastlineMTPDrafter] = None
-    if arch == "qwen4_moe":
+    drafter: Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter]] = None
+    if arch == "inkling2_loop":
+        model, manifest = load_coastline_inkling2(
+            model_dir,
+            safetensors_path=safetensors_path,
+            verbose=verbose,
+        )
+        if spec_mode != "off":
+            sp = _find_inkling2_speculator_path(model_dir, override=mtp_model)
+            if sp is not None:
+                drafter = load_coastline_inkling2_drafter(sp, target=model, verbose=verbose)
+            elif spec_mode == "on":
+                raise FileNotFoundError(
+                    f"Speculative decoding requested (--speculative on) but no 4-bit speculator "
+                    f"weight file was found in {model_dir}"
+                )
+    elif arch == "qwen4_moe":
         model, manifest = load_coastline_qwen4(
             model_dir,
             safetensors_path=safetensors_path,
@@ -148,7 +194,7 @@ def load_model_and_tokenizer(
             use_dual_gemv=use_dual_gemv,
             verbose=verbose,
         )
-        if use_mtp:
+        if spec_mode != "off":
             mtp_src = mtp_model if mtp_model is not None else DEFAULT_MTP_MODEL_ID
             drafter = load_coastline_mtp(mtp_src, verbose=verbose)
 
@@ -162,13 +208,15 @@ def load(
     *,
     engram_mode: str = "auto",
     use_mtp: bool = True,
+    speculative: str = "auto",
     mtp_model: Optional[str | Path] = None,
     verbose: bool = True,
-) -> Tuple[Union[CoastlineQwen38Model, CoastlineQwen4Model], Any]:
+) -> Tuple[Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model], Any]:
     """Convenience API: `model, tokenizer = coastline_mlx.load(repo_or_path)`."""
     model, _, tokenizer, _, _, _ = load_model_and_tokenizer(
         model_path_or_id,
         use_mtp=use_mtp,
+        speculative=speculative,
         mtp_model=mtp_model,
         engram_mode=engram_mode,
         verbose=verbose,
@@ -179,6 +227,7 @@ def load(
 __all__ = [
     "DEFAULT_MODEL_ID",
     "DEFAULT_QWEN4_MODEL_ID",
+    "DEFAULT_INKLING2_MODEL_ID",
     "DEFAULT_MTP_MODEL_ID",
     "detect_model_arch",
     "resolve_model_dir",

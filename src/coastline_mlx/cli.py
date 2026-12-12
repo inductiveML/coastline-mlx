@@ -12,13 +12,26 @@ from typing import Any, Dict, List, Optional, Sequence
 import mlx.core as mx
 
 from coastline_mlx.hub import DEFAULT_MODEL_ID, load_model_and_tokenizer
+from coastline_mlx.inkling2 import (
+    CoastlineInkling2Drafter,
+    CoastlineInkling2Model,
+    Inkling2SpecStats,
+    sample_inkling2_token,
+    speculative_stream_generate_inkling2,
+    stream_generate_inkling2,
+)
 from coastline_mlx.mtp import (
     SpeculativeStats,
     sample_next_token,
     speculative_stream_generate,
     stream_generate_tokens,
 )
-from coastline_mlx.server import CoastlineEngine, run_server
+from coastline_mlx.server import (
+    CoastlineEngine,
+    _decode_inkling2_display,
+    _normalize_reasoning_effort,
+    run_server,
+)
 
 
 def _get_active_gb() -> float:
@@ -49,11 +62,18 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
         help="Qwen4 Layer-2 Engram backing: auto (>=36G metal_nocopy, 20-35G cpu_mmap, <=18G ssd_stream)",
     )
     p.add_argument(
+        "--speculative",
+        type=str,
+        default="auto",
+        choices=["auto", "on", "off"],
+        help="Speculative decoding mode: auto (default ON with adaptive gating), on (fixed), or off",
+    )
+    p.add_argument(
         "--mtp",
         dest="use_mtp",
         action="store_true",
         default=True,
-        help="Enable lossless native Multi-Token Prediction speculative decoding (default: enabled)",
+        help="Enable lossless native speculative decoding (default: enabled)",
     )
     p.add_argument(
         "--no-mtp",
@@ -165,6 +185,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Disable thinking mode in chat templates that support it",
     )
+    p_chat.add_argument(
+        "--reasoning-effort",
+        type=str,
+        default=None,
+        choices=["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        help="Reasoning effort level for Inkling-2-Mini (off|low|medium|high)",
+    )
 
     # 2b. generate (single-shot convenience alias)
     p_gen = sub.add_parser(
@@ -197,6 +224,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Disable thinking mode in chat templates that support it",
     )
+    p_gen.add_argument(
+        "--reasoning-effort",
+        type=str,
+        default=None,
+        choices=["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        help="Reasoning effort level for Inkling-2-Mini (off|low|medium|high)",
+    )
 
     # 3. bench
     p_bench = sub.add_parser(
@@ -218,15 +252,43 @@ def _stream_single_turn(
     eos_ids: set[int],
     prompt_ids: List[int],
     args: argparse.Namespace,
-) -> tuple[str, Any, Optional[SpeculativeStats]]:
+) -> tuple[str, Any, Any]:
     _reset_peak_memory()
     generated_ids: List[int] = []
     printed_len = 0
     last_step: Any = None
-    mtp_stats: Optional[SpeculativeStats] = None
+    spec_stats: Any = None
+    is_inkling2 = isinstance(model, CoastlineInkling2Model)
 
-    if drafter is not None:
-        mtp_stats = SpeculativeStats()
+    if is_inkling2:
+        if isinstance(drafter, CoastlineInkling2Drafter):
+            spec_stats = Inkling2SpecStats()
+            k_d = min(max(int(args.mtp_steps), 1), 7) if args.mtp_steps != 5 else 4
+            gen_iter: Any = speculative_stream_generate_inkling2(
+                model,
+                drafter,
+                prompt_ids,
+                max_tokens=args.max_tokens,
+                k_draft=k_d,
+                temp=args.temp,
+                top_p=args.top_p,
+                top_k=args.top_k,
+                eos_token_ids=eos_ids,
+                adaptive_gate=(str(args.speculative).lower() == "auto"),
+                stats_out=spec_stats,
+            )
+        else:
+            gen_iter = stream_generate_inkling2(
+                model,
+                prompt_ids,
+                max_tokens=args.max_tokens,
+                temp=args.temp,
+                top_p=args.top_p,
+                top_k=args.top_k,
+                eos_token_ids=eos_ids,
+            )
+    elif drafter is not None:
+        spec_stats = SpeculativeStats()
         gen_iter = speculative_stream_generate(
             model,
             drafter,
@@ -242,7 +304,7 @@ def _stream_single_turn(
             conf_threshold=args.mtp_conf_thresh,
             k_min=args.mtp_k_min,
             k_max=args.mtp_k_max,
-            stats_out=mtp_stats,
+            stats_out=spec_stats,
         )
     else:
         gen_iter = stream_generate_tokens(
@@ -260,26 +322,35 @@ def _stream_single_turn(
         if step.token in eos_ids:
             break
         generated_ids.append(int(step.token))
-        decoded = tokenizer.decode(generated_ids, skip_special_tokens=True)
+        decoded = (
+            _decode_inkling2_display(tokenizer, generated_ids)
+            if is_inkling2
+            else tokenizer.decode(generated_ids, skip_special_tokens=True)
+        )
         safe = decoded.rstrip("\ufffd")
         if len(safe) > printed_len:
             sys.stdout.write(safe[printed_len:])
             sys.stdout.flush()
             printed_len = len(safe)
 
-    final_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
+    final_text = (
+        _decode_inkling2_display(tokenizer, generated_ids)
+        if is_inkling2
+        else tokenizer.decode(generated_ids, skip_special_tokens=True)
+    )
     if len(final_text) > printed_len:
         sys.stdout.write(final_text[printed_len:])
         sys.stdout.flush()
     sys.stdout.write("\n")
     sys.stdout.flush()
-    return final_text, last_step, mtp_stats
+    return final_text, last_step, spec_stats
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
     model, drafter, tokenizer, eos_ids, _, _ = load_model_and_tokenizer(
         args.model,
         use_mtp=args.use_mtp,
+        speculative=args.speculative,
         mtp_model=args.mtp_model,
         engram_mode=args.engram_mode,
         verbose=True,
@@ -291,6 +362,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         eos_ids,
         model_id=served_name,
         drafter=drafter,
+        speculative_mode=args.speculative,
         mtp_steps=args.mtp_steps,
         mtp_shortlist=args.mtp_shortlist,
         mtp_dynamic=args.mtp_dynamic,
@@ -301,7 +373,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     )
     print(
         f"[Coastline Server] Serving {served_name} on http://{args.host}:{args.port}/v1 "
-        f"(MTP={'on' if drafter is not None else 'off'}, active RAM={_get_active_gb():.2f} GB)"
+        f"(speculative={'on' if drafter is not None else 'off'}, active RAM={_get_active_gb():.2f} GB)"
     )
     run_server(engine, host=args.host, port=args.port)
     return 0
@@ -312,20 +384,30 @@ def _cmd_chat(args: argparse.Namespace) -> int:
     model, drafter, tokenizer, eos_ids, _, _ = load_model_and_tokenizer(
         args.model,
         use_mtp=args.use_mtp,
+        speculative=args.speculative,
         mtp_model=args.mtp_model,
         engram_mode=args.engram_mode,
         verbose=True,
     )
+    is_inkling2 = isinstance(model, CoastlineInkling2Model)
 
     def _encode_messages(msgs: List[Dict[str, str]]) -> List[int]:
         if (not args.no_chat_template) and hasattr(tokenizer, "apply_chat_template"):
             kwargs: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
-            if getattr(args, "enable_thinking", None) is not None:
+            if is_inkling2:
+                eff = _normalize_reasoning_effort(
+                    getattr(args, "reasoning_effort", None),
+                    getattr(args, "enable_thinking", None),
+                )
+                if eff is not None:
+                    kwargs["reasoning_effort"] = eff
+            elif getattr(args, "enable_thinking", None) is not None:
                 kwargs["enable_thinking"] = bool(args.enable_thinking)
             try:
                 text = tokenizer.apply_chat_template(msgs, **kwargs)
             except TypeError:
                 kwargs.pop("enable_thinking", None)
+                kwargs.pop("reasoning_effort", None)
                 text = tokenizer.apply_chat_template(msgs, **kwargs)
         else:
             text = msgs[-1]["content"]
@@ -345,10 +427,16 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         if last_step is not None:
             extra = ""
             if mtp_stats is not None:
-                extra = (
-                    f" | MTP: {mtp_stats.mean_accepted_per_cycle:.2f} tok/cyc "
-                    f"({mtp_stats.acceptance_rate_pct:.1f}% acc)"
-                )
+                if isinstance(mtp_stats, Inkling2SpecStats):
+                    extra = (
+                        f" | Spec: {mtp_stats.mean_emitted_per_cycle:.2f} tok/cyc "
+                        f"({mtp_stats.acceptance_rate * 100.0:.1f}% acc)"
+                    )
+                else:
+                    extra = (
+                        f" | MTP: {mtp_stats.mean_accepted_per_cycle:.2f} tok/cyc "
+                        f"({mtp_stats.acceptance_rate_pct:.1f}% acc)"
+                    )
             print(
                 f"Prompt: {last_step.prompt_tokens} tok ({last_step.prompt_tps:.2f} tok/s) | "
                 f"Gen: {last_step.generation_tokens} tok ({last_step.generation_tps:.2f} tok/s){extra} | "
@@ -411,45 +499,66 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     model, drafter, tokenizer, eos_ids, manifest, _ = load_model_and_tokenizer(
         args.model,
         use_mtp=args.use_mtp,
+        speculative=args.speculative,
         mtp_model=args.mtp_model,
         engram_mode=args.engram_mode,
         verbose=True,
     )
+    is_inkling2 = isinstance(model, CoastlineInkling2Model)
+    k_ink = min(max(int(args.mtp_steps), 1), 7) if args.mtp_steps != 5 else 4
 
     # Warmup compile all Metal pipelines
     print("[Bench] Warming up Apple Silicon Metal pipelines...")
     warm_ids = mx.arange(1, 17, dtype=mx.int32)
-    for _ in stream_generate_tokens(model, warm_ids, max_tokens=4, temp=0.0):
-        pass
-    if drafter is not None:
-        for _ in speculative_stream_generate(
-            model,
-            drafter,
-            warm_ids,
-            max_tokens=args.mtp_steps + 2,
-            num_draft_tokens=args.mtp_steps,
-            temp=0.0,
-            shortlist_size=args.mtp_shortlist,
-            dynamic_mode=args.mtp_dynamic,
-            conf_threshold=args.mtp_conf_thresh,
-            k_min=args.mtp_k_min,
-            k_max=args.mtp_k_max,
-        ):
+    if is_inkling2:
+        for _ in stream_generate_inkling2(model, warm_ids, max_tokens=4, temp=0.0):
             pass
+        if isinstance(drafter, CoastlineInkling2Drafter):
+            for _ in speculative_stream_generate_inkling2(
+                model,
+                drafter,
+                warm_ids,
+                max_tokens=k_ink + 2,
+                k_draft=k_ink,
+                temp=0.0,
+                adaptive_gate=(str(args.speculative).lower() == "auto"),
+            ):
+                pass
+    else:
+        for _ in stream_generate_tokens(model, warm_ids, max_tokens=4, temp=0.0):
+            pass
+        if drafter is not None:
+            for _ in speculative_stream_generate(
+                model,
+                drafter,
+                warm_ids,
+                max_tokens=args.mtp_steps + 2,
+                num_draft_tokens=args.mtp_steps,
+                temp=0.0,
+                shortlist_size=args.mtp_shortlist,
+                dynamic_mode=args.mtp_dynamic,
+                conf_threshold=args.mtp_conf_thresh,
+                k_min=args.mtp_k_min,
+                k_max=args.mtp_k_max,
+            ):
+                pass
     mx.synchronize()
     mx.clear_cache()
     _reset_peak_memory()
 
     # 1. Prompt processing benchmark (pp512)
     pp_len = int(args.pp_len)
-    prompt_ids = mx.array(
-        [(i * 131 + 17) % model.config.vocab_size for i in range(pp_len)], dtype=mx.int32
-    )
+    v_lim = getattr(model.config, "unpadded_vocab_size", model.config.vocab_size)
+    prompt_ids = mx.array([(i * 131 + 17) % v_lim for i in range(pp_len)], dtype=mx.int32)
     cache = model.make_cache()
     t0 = time.perf_counter()
     logits = model(prompt_ids[None, :], cache=cache, last_only=True)
-    first_tok = sample_next_token(logits[:, -1, :], temp=0.0)
-    mx.eval(first_tok, [c.state for c in cache])
+    if is_inkling2:
+        first_tok = sample_inkling2_token(logits[0, -1], temp=0.0)
+        mx.eval(cache.state)
+    else:
+        first_tok = sample_next_token(logits[:, -1, :], temp=0.0)
+        mx.eval(first_tok, [c.state for c in cache])
     mx.synchronize()
     pp_sec = max(time.perf_counter() - t0, 1e-9)
     pp_tps = float(pp_len) / pp_sec
@@ -472,7 +581,48 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         mx.clear_cache()
         _reset_peak_memory()
 
-        if drafter is not None:
+        if is_inkling2 and isinstance(drafter, CoastlineInkling2Drafter):
+            istats = Inkling2SpecStats()
+            for st in speculative_stream_generate_inkling2(
+                model,
+                drafter,
+                pids,
+                max_tokens=tg_len,
+                k_draft=k_ink,
+                temp=0.0,
+                eos_token_ids=eos_ids,
+                adaptive_gate=(str(args.speculative).lower() == "auto"),
+                stats_out=istats,
+            ):
+                if st.token in eos_ids:
+                    break
+            mx.synchronize()
+            d = istats.to_dict()
+            domain_results[dom] = {
+                "generation_tps": d["generation_tps"],
+                "mean_emitted_per_cycle": d["mean_emitted_per_cycle"],
+                "acceptance_rate_pct": d["acceptance_rate_pct"],
+                "active_memory_gb": d["active_memory_gb"],
+                "peak_memory_gb": d["peak_memory_gb"],
+            }
+            tps_vals.append(d["generation_tps"])
+        elif is_inkling2:
+            last_st = None
+            for st in stream_generate_inkling2(
+                model, pids, max_tokens=tg_len, temp=0.0, eos_token_ids=eos_ids
+            ):
+                last_st = st
+                if st.token in eos_ids:
+                    break
+            mx.synchronize()
+            tps = round(last_st.generation_tps if last_st is not None else 0.0, 2)
+            domain_results[dom] = {
+                "generation_tps": tps,
+                "active_memory_gb": round(_get_active_gb(), 3),
+                "peak_memory_gb": round(_get_peak_gb(), 3),
+            }
+            tps_vals.append(tps)
+        elif drafter is not None:
             stats = SpeculativeStats()
             for st in speculative_stream_generate(
                 model,
@@ -519,7 +669,9 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             tps_vals.append(tps)
 
     mean_tps = round(sum(tps_vals) / max(len(tps_vals), 1), 2)
-    payload_gb = int(manifest.get("audit", {}).get("total_bytes", 5_940_824_064)) / 1e9
+    payload_gb = int(
+        manifest.get("weights_bytes", manifest.get("audit", {}).get("total_bytes", 5_940_824_064))
+    ) / 1e9
     active_gb = round(_get_active_gb(), 3)
     peak_gb = round(_get_peak_gb(), 3)
 

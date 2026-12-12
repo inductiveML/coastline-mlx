@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from coastline_mlx.hub import (
+    DEFAULT_INKLING2_MODEL_ID,
     DEFAULT_MODEL_ID,
     DEFAULT_MTP_MODEL_ID,
     DEFAULT_QWEN4_MODEL_ID,
@@ -12,6 +13,20 @@ from coastline_mlx.hub import (
     load_model_and_tokenizer,
     resolve_model_dir,
     resolve_weights_path,
+)
+from coastline_mlx.inkling2 import (
+    CoastlineInkling2Cache,
+    CoastlineInkling2Config,
+    CoastlineInkling2Drafter,
+    CoastlineInkling2Model,
+    CoastlineVariableLinear,
+    CoastlineVariableMoEProj,
+    Inkling2SpecStats,
+    Inkling2StreamStep,
+    load_coastline_inkling2,
+    load_coastline_inkling2_drafter,
+    speculative_stream_generate_inkling2,
+    stream_generate_inkling2,
 )
 from coastline_mlx.layers import (
     CoastlineQuantEmbedding,
@@ -56,12 +71,13 @@ from coastline_mlx.qwen4 import (
     resolve_engram_mode,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
     "DEFAULT_MODEL_ID",
     "DEFAULT_QWEN4_MODEL_ID",
+    "DEFAULT_INKLING2_MODEL_ID",
     "DEFAULT_MTP_MODEL_ID",
     "detect_model_arch",
     "resolve_model_dir",
@@ -91,6 +107,18 @@ __all__ = [
     "get_host_memory_gib",
     "resolve_engram_mode",
     "load_coastline_qwen4",
+    "CoastlineInkling2Config",
+    "CoastlineInkling2Cache",
+    "CoastlineInkling2Model",
+    "CoastlineInkling2Drafter",
+    "CoastlineVariableLinear",
+    "CoastlineVariableMoEProj",
+    "Inkling2SpecStats",
+    "Inkling2StreamStep",
+    "load_coastline_inkling2",
+    "load_coastline_inkling2_drafter",
+    "stream_generate_inkling2",
+    "speculative_stream_generate_inkling2",
     "CoastlineMTPDrafter",
     "DraftResult",
     "SpeculativeStep",
