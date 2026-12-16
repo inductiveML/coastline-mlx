@@ -4,14 +4,38 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+def _maybe_apply_inkling_cb_boost(argv: Optional[Sequence[str]] = None) -> bool:
+    """Apply M1 Pro G13 MLX command-buffer boost ONLY when invoking Inkling (pre-MLX import).
+
+    Benchmarked +20.4% decode speedup on Inkling-2-Mini (11.3 -> 13.6 tok/s), while
+    regressing Qwen4 (-8.7%) and Loyal (-3.2%). Respects explicit user env overrides.
+    """
+    args_seq = sys.argv[1:] if argv is None else argv
+    if any("inkling" in str(a).lower() for a in args_seq):
+        os.environ.setdefault("MLX_MAX_OPS_PER_BUFFER", "400")
+        os.environ.setdefault("MLX_MAX_MB_PER_BUFFER", "1048576")
+        return True
+    return False
+
+
+_maybe_apply_inkling_cb_boost()
 
 import mlx.core as mx
 
-from coastline_mlx.hub import DEFAULT_MODEL_ID, load_model_and_tokenizer
+from coastline_mlx.hub import (
+    DEFAULT_INKLING2_MODEL_ID,
+    DEFAULT_LOYAL_MODEL_ID,
+    DEFAULT_MODEL_ID,
+    DEFAULT_QWEN4_MODEL_ID,
+    load_model_and_tokenizer,
+)
 from coastline_mlx.inkling2 import (
     CoastlineInkling2Drafter,
     CoastlineInkling2Model,
@@ -20,18 +44,65 @@ from coastline_mlx.inkling2 import (
     speculative_stream_generate_inkling2,
     stream_generate_inkling2,
 )
+from coastline_mlx.loyal import LoyalQwen38Model
 from coastline_mlx.mtp import (
     SpeculativeStats,
     sample_next_token,
     speculative_stream_generate,
     stream_generate_tokens,
 )
+from coastline_mlx.qwen4 import (
+    CoastlineQwen4DFlashDrafter,
+    DFlashSpecStats,
+    speculative_stream_generate_qwen4_dflash,
+)
 from coastline_mlx.server import (
     CoastlineEngine,
+    ModelRegistry,
+    _apply_mlx_cache_limit,
     _decode_inkling2_display,
     _normalize_reasoning_effort,
+    _resolve_max_cache_gb,
     run_server,
 )
+
+
+MODEL_SHORTCUTS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "inkling": (DEFAULT_INKLING2_MODEL_ID, ("inkling", "inkling2", "inkling-2", "inkling-2-mini")),
+    "inkling2": (DEFAULT_INKLING2_MODEL_ID, ("inkling", "inkling2", "inkling-2", "inkling-2-mini")),
+    "inkling-2": (DEFAULT_INKLING2_MODEL_ID, ("inkling", "inkling2", "inkling-2", "inkling-2-mini")),
+    "inkling-2-mini": (DEFAULT_INKLING2_MODEL_ID, ("inkling", "inkling2", "inkling-2", "inkling-2-mini")),
+    "qwen4": (DEFAULT_QWEN4_MODEL_ID, ("qwen4", "qwen4-35b")),
+    "qwen4-35b": (DEFAULT_QWEN4_MODEL_ID, ("qwen4", "qwen4-35b")),
+    "loyal": (DEFAULT_LOYAL_MODEL_ID, ("loyal", "loyal-6gb")),
+    "loyal-6gb": (DEFAULT_LOYAL_MODEL_ID, ("loyal", "loyal-6gb")),
+    "qwen38": (DEFAULT_MODEL_ID, ("qwen38", "qwen3.8", "27b")),
+    "qwen3.8": (DEFAULT_MODEL_ID, ("qwen38", "qwen3.8", "27b")),
+}
+
+
+def expand_model_shortcut(spec: str) -> Tuple[str, Tuple[str, ...]]:
+    """Expand friendly CLI shortcuts (`inkling`, `qwen4`, `loyal`, `qwen38`) to canonical model IDs."""
+    raw = str(spec).strip()
+    hit = MODEL_SHORTCUTS.get(raw.lower())
+    if hit is not None:
+        return hit
+    return raw, ()
+
+
+def parse_models_spec(models_csv: str) -> List[Tuple[str, Tuple[str, ...]]]:
+    """Parse a comma-separated `--models` list into deduplicated `(model_id, aliases)` entries."""
+    out: List[Tuple[str, Tuple[str, ...]]] = []
+    seen: set[str] = set()
+    for part in str(models_csv).split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        mid, aliases = expand_model_shortcut(tok)
+        if mid not in seen:
+            seen.add(mid)
+            out.append((mid, aliases))
+    return out
 
 
 def _get_active_gb() -> float:
@@ -62,6 +133,26 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
         help="Qwen4 Layer-2 Engram backing: auto (>=36G metal_nocopy, 20-35G cpu_mmap, <=18G ssd_stream)",
     )
     p.add_argument(
+        "--kv-quant",
+        type=str,
+        default="auto",
+        choices=["auto", "bf16", "tq4"],
+        help="Qwen4 QSA KV cache quantization: auto (<=36G tq4, >36G bf16), bf16, or tq4 (Block-H64 4-bit TurboQuant)",
+    )
+    p.add_argument(
+        "--dflash-dir",
+        type=str,
+        default=None,
+        help="Override DFlash2 companion draft dir/repo for Qwen4 (auto-downloaded on >=20G Macs or used if cached)",
+    )
+    p.add_argument(
+        "--no-dflash-q8",
+        dest="dflash_q8",
+        action="store_false",
+        default=True,
+        help="Keep DFlash2 draft linear projections in BF16 instead of on-the-fly affine Q8 quantization",
+    )
+    p.add_argument(
         "--speculative",
         type=str,
         default="auto",
@@ -90,8 +181,8 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--mtp-steps",
         type=int,
-        default=5,
-        help="Speculative draft tokens per verification cycle (default: 5)",
+        default=None,
+        help="Speculative draft tokens per verification cycle (default: 3 for Loyal 6GB, 5 for Coastline Qwen3.8)",
     )
     p.add_argument(
         "--mtp-shortlist",
@@ -124,6 +215,12 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
         default=5,
         help="Maximum draft steps for dynamic schedules (default: 5)",
     )
+    p.add_argument(
+        "--max-cache-gb",
+        type=float,
+        default=None,
+        help="MLX Metal allocator buffer cache limit in GB (overrides $COASTLINE_MAX_CACHE_GB; default: 2.0 for Inkling-2-Mini)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -153,6 +250,76 @@ def build_parser() -> argparse.ArgumentParser:
         default=512,
         help="Default max_tokens when omitted by a client (default: 512)",
     )
+    p_serve.add_argument(
+        "--no-warmup",
+        dest="warmup",
+        action="store_false",
+        default=True,
+        help="Skip boot Metal shader pre-warming (Inkling, Qwen4, Loyal)",
+    )
+    p_serve.add_argument(
+        "--session-cache",
+        dest="session_cache",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable multi-turn HotSession prefix KV/GDN/PLE caching across all models (default: enabled)",
+    )
+    p_serve.add_argument(
+        "--session-slots",
+        type=int,
+        default=2,
+        help="Max concurrent resident HotSessionPool slots in RAM (default: 2; use 1 on <=18GB Macs)",
+    )
+    p_serve.add_argument(
+        "--cache-dir",
+        type=str,
+        default=None,
+        help="SSD Warm Start cache directory (default: $COASTLINE_CACHE_DIR or ~/.cache/coastline-mlx/warm)",
+    )
+    p_serve.add_argument(
+        "--disk-cache",
+        dest="disk_cache",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Persist Warm Start session checkpoints to SSD across restarts (default: enabled)",
+    )
+    p_serve.add_argument(
+        "--max-disk-gb",
+        type=float,
+        default=4.0,
+        help="Max SSD Warm Start cache size in GB (default: 4.0)",
+    )
+    p_serve.add_argument(
+        "--rad1",
+        dest="rad1",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable RAD-1 multi-source prompt/session lookup & adaptive speculation (default: enabled)",
+    )
+    p_serve.add_argument(
+        "--thinking-budget",
+        type=int,
+        default=None,
+        help="Default thinking token budget before forced wrap-up (default: unlimited)",
+    )
+    p_serve.add_argument(
+        "--api-key",
+        type=str,
+        default=None,
+        help="Optional API key required via Authorization: Bearer or x-api-key header (or $COASTLINE_API_KEY)",
+    )
+    p_serve.add_argument(
+        "--cors-origin",
+        action="append",
+        default=None,
+        help="Additional allowed CORS origin (repeatable; merges with $COASTLINE_CORS_ORIGINS)",
+    )
+    p_serve.add_argument(
+        "--models",
+        type=str,
+        default=None,
+        help="Comma-separated models for multi-model LRU hot-swap registry (e.g. inkling,qwen4,loyal)",
+    )
 
     # 2. chat
     p_chat = sub.add_parser(
@@ -166,6 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (default: 0.0 greedy)")
     p_chat.add_argument("--top-p", type=float, default=0.95, help="Nucleus sampling top-p (default: 0.95)")
     p_chat.add_argument("--top-k", type=int, default=20, help="Top-k sampling cutoff (default: 20)")
+    p_chat.add_argument("--presence-penalty", type=float, default=0.0, help="OpenAI presence penalty (default: 0.0; 1.5 recommended for Loyal 6GB)")
     p_chat.add_argument("--seed", type=int, default=42, help="PRNG seed (default: 42)")
     p_chat.add_argument(
         "--no-chat-template",
@@ -205,6 +373,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (default: 0.0 greedy)")
     p_gen.add_argument("--top-p", type=float, default=0.95, help="Nucleus sampling top-p (default: 0.95)")
     p_gen.add_argument("--top-k", type=int, default=20, help="Top-k sampling cutoff (default: 20)")
+    p_gen.add_argument("--presence-penalty", type=float, default=0.0, help="OpenAI presence penalty (default: 0.0; 1.5 recommended for Loyal 6GB)")
     p_gen.add_argument("--seed", type=int, default=42, help="PRNG seed (default: 42)")
     p_gen.add_argument(
         "--no-chat-template",
@@ -259,11 +428,14 @@ def _stream_single_turn(
     last_step: Any = None
     spec_stats: Any = None
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
+    is_loyal = isinstance(model, LoyalQwen38Model)
+    eff_mtp_steps = int(args.mtp_steps) if args.mtp_steps is not None else (3 if is_loyal else 5)
+    eff_presence = float(getattr(args, "presence_penalty", 0.0) or 0.0)
 
     if is_inkling2:
         if isinstance(drafter, CoastlineInkling2Drafter):
             spec_stats = Inkling2SpecStats()
-            k_d = min(max(int(args.mtp_steps), 1), 7)
+            k_d = min(max(eff_mtp_steps, 1), 7)
             gen_iter: Any = speculative_stream_generate_inkling2(
                 model,
                 drafter,
@@ -287,6 +459,20 @@ def _stream_single_turn(
                 top_k=args.top_k,
                 eos_token_ids=eos_ids,
             )
+    elif isinstance(drafter, CoastlineQwen4DFlashDrafter):
+        spec_stats = DFlashSpecStats()
+        gen_iter = speculative_stream_generate_qwen4_dflash(
+            model,
+            drafter,
+            prompt_ids,
+            max_tokens=args.max_tokens,
+            temp=args.temp,
+            top_p=args.top_p,
+            top_k=args.top_k,
+            eos_token_ids=eos_ids,
+            adaptive_l1=(str(args.speculative).lower() == "auto"),
+            stats_out=spec_stats,
+        )
     elif drafter is not None:
         spec_stats = SpeculativeStats()
         gen_iter = speculative_stream_generate(
@@ -294,10 +480,11 @@ def _stream_single_turn(
             drafter,
             prompt_ids,
             max_tokens=args.max_tokens,
-            num_draft_tokens=args.mtp_steps,
+            num_draft_tokens=eff_mtp_steps,
             temp=args.temp,
             top_p=args.top_p,
             top_k=args.top_k,
+            presence_penalty=eff_presence,
             eos_token_ids=eos_ids,
             shortlist_size=args.mtp_shortlist,
             dynamic_mode=args.mtp_dynamic,
@@ -314,6 +501,7 @@ def _stream_single_turn(
             temp=args.temp,
             top_p=args.top_p,
             top_k=args.top_k,
+            presence_penalty=eff_presence,
             eos_token_ids=eos_ids,
         )
 
@@ -347,51 +535,132 @@ def _stream_single_turn(
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    served_name = args.served_model_name or str(args.model)
-
-    def _load() -> tuple[Any, Any, Any, set[int]]:
-        model, drafter, tokenizer, eos_ids, _, _ = load_model_and_tokenizer(
-            args.model,
-            use_mtp=args.use_mtp,
-            speculative=args.speculative,
-            mtp_model=args.mtp_model,
-            engram_mode=args.engram_mode,
-            verbose=True,
+    disk_cache_dir = (
+        (
+            args.cache_dir
+            or os.environ.get("COASTLINE_CACHE_DIR")
+            or str(Path.home() / ".cache" / "coastline-mlx" / "warm")
         )
-        return model, drafter, tokenizer, eos_ids
+        if (args.session_cache and args.disk_cache)
+        else None
+    )
+
+    def _make_loader(model_spec: str):
+        def _load() -> tuple[Any, Any, Any, set[int]]:
+            model, drafter, tokenizer, eos_ids, _, _ = load_model_and_tokenizer(
+                model_spec,
+                use_mtp=args.use_mtp,
+                speculative=args.speculative,
+                mtp_model=args.mtp_model,
+                dflash_dir=args.dflash_dir,
+                dflash_q8=args.dflash_q8,
+                engram_mode=args.engram_mode,
+                kv_quant=args.kv_quant,
+                verbose=True,
+            )
+            return model, drafter, tokenizer, eos_ids
+
+        return _load
+
+    common_engine_kwargs: Dict[str, Any] = {
+        "speculative_mode": args.speculative,
+        "mtp_steps": args.mtp_steps,
+        "mtp_shortlist": args.mtp_shortlist,
+        "mtp_dynamic": args.mtp_dynamic,
+        "mtp_conf_thresh": args.mtp_conf_thresh,
+        "mtp_k_min": args.mtp_k_min,
+        "mtp_k_max": args.mtp_k_max,
+        "default_max_tokens": args.default_max_tokens,
+        "default_thinking_budget": args.thinking_budget,
+        "session_cache": args.session_cache,
+        "session_max_slots": args.session_slots,
+        "disk_cache_dir": disk_cache_dir,
+        "max_disk_gb": args.max_disk_gb,
+        "max_cache_gb": args.max_cache_gb,
+        "enable_rad1": args.rad1,
+    }
+
+    if args.models:
+        model_specs = parse_models_spec(args.models)
+        if not model_specs:
+            raise ValueError("--models must contain at least one model ID or shortcut")
+        registry = ModelRegistry(max_loaded_models=1)
+        for mid, aliases in model_specs:
+            eng_kw = dict(common_engine_kwargs)
+            eng_kw["model_id"] = mid
+            eng_kw["warmup"] = bool(args.warmup)
+            registry.register(mid, _make_loader(mid), engine_kwargs=eng_kw, aliases=aliases)
+        first_id = model_specs[0][0]
+        engine = registry.get_engine(first_id)
+        spec_label = (
+            "dflash"
+            if engine.is_dflash
+            else ("dspark" if engine.is_dspark else ("mtp" if engine.drafter is not None else "off"))
+        )
+        print(
+            f"[Coastline Server] Serving multi-model registry ({len(model_specs)} models, "
+            f"active={first_id}) on http://{args.host}:{args.port}/v1 "
+            f"(speculative={spec_label}, rad1={'on' if engine.enable_rad1 else 'off'}, "
+            f"kv={getattr(engine.model, 'kv_quant', 'bf16')}, "
+            f"active RAM={_get_active_gb():.2f} GB)"
+        )
+        run_server(
+            registry,
+            host=args.host,
+            port=args.port,
+            api_key=args.api_key,
+            cors_origins=args.cors_origin,
+        )
+        return 0
+
+    resolved_model, _ = expand_model_shortcut(str(args.model))
+    served_name = args.served_model_name or resolved_model
 
     engine = CoastlineEngine.create_from_loader(
-        _load,
-        warmup=True,
+        _make_loader(resolved_model),
+        warmup=bool(args.warmup),
         model_id=served_name,
-        speculative_mode=args.speculative,
-        mtp_steps=args.mtp_steps,
-        mtp_shortlist=args.mtp_shortlist,
-        mtp_dynamic=args.mtp_dynamic,
-        mtp_conf_thresh=args.mtp_conf_thresh,
-        mtp_k_min=args.mtp_k_min,
-        mtp_k_max=args.mtp_k_max,
-        default_max_tokens=args.default_max_tokens,
+        **common_engine_kwargs,
+    )
+    spec_label = (
+        "dflash"
+        if engine.is_dflash
+        else ("dspark" if engine.is_dspark else ("mtp" if engine.drafter is not None else "off"))
     )
     print(
         f"[Coastline Server] Serving {served_name} on http://{args.host}:{args.port}/v1 "
-        f"(speculative={'on' if engine.drafter is not None else 'off'}, active RAM={_get_active_gb():.2f} GB)"
+        f"(speculative={spec_label}, rad1={'on' if engine.enable_rad1 else 'off'}, "
+        f"kv={getattr(engine.model, 'kv_quant', 'bf16')}, "
+        f"session_cache={'on' if engine._session_pool is not None else 'off'}, "
+        f"disk_cache={'on' if engine._disk_cache is not None else 'off'}, "
+        f"active RAM={_get_active_gb():.2f} GB)"
     )
-    run_server(engine, host=args.host, port=args.port)
+    run_server(
+        engine,
+        host=args.host,
+        port=args.port,
+        api_key=args.api_key,
+        cors_origins=args.cors_origin,
+    )
     return 0
 
 
 def _cmd_chat(args: argparse.Namespace) -> int:
     mx.random.seed(int(args.seed))
+    resolved_model, _ = expand_model_shortcut(str(args.model))
     model, drafter, tokenizer, eos_ids, _, _ = load_model_and_tokenizer(
-        args.model,
+        resolved_model,
         use_mtp=args.use_mtp,
         speculative=args.speculative,
         mtp_model=args.mtp_model,
+        dflash_dir=args.dflash_dir,
+        dflash_q8=args.dflash_q8,
         engram_mode=args.engram_mode,
+        kv_quant=args.kv_quant,
         verbose=True,
     )
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
+    _apply_mlx_cache_limit(_resolve_max_cache_gb(args.max_cache_gb, is_inkling2=is_inkling2))
 
     def _encode_messages(msgs: List[Dict[str, str]]) -> List[int]:
         if (not args.no_chat_template) and hasattr(tokenizer, "apply_chat_template"):
@@ -433,6 +702,11 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                     extra = (
                         f" | Spec: {mtp_stats.mean_emitted_per_cycle:.2f} tok/cyc "
                         f"({mtp_stats.acceptance_rate * 100.0:.1f}% acc)"
+                    )
+                elif isinstance(mtp_stats, DFlashSpecStats):
+                    extra = (
+                        f" | DFlash2: {mtp_stats.mean_emitted_per_cycle:.2f} tok/cyc "
+                        f"({mtp_stats.acceptance_rate_pct:.1f}% acc)"
                     )
                 else:
                     extra = (
@@ -498,16 +772,24 @@ _BENCH_PROMPTS: Dict[str, str] = {
 
 
 def _cmd_bench(args: argparse.Namespace) -> int:
+    resolved_model, _ = expand_model_shortcut(str(args.model))
     model, drafter, tokenizer, eos_ids, manifest, _ = load_model_and_tokenizer(
-        args.model,
+        resolved_model,
         use_mtp=args.use_mtp,
         speculative=args.speculative,
         mtp_model=args.mtp_model,
+        dflash_dir=args.dflash_dir,
+        dflash_q8=args.dflash_q8,
         engram_mode=args.engram_mode,
+        kv_quant=args.kv_quant,
         verbose=True,
     )
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
-    k_ink = min(max(int(args.mtp_steps), 1), 7)
+    is_loyal = isinstance(model, LoyalQwen38Model)
+    is_dflash = isinstance(drafter, CoastlineQwen4DFlashDrafter)
+    _apply_mlx_cache_limit(_resolve_max_cache_gb(args.max_cache_gb, is_inkling2=is_inkling2))
+    eff_mtp_steps = int(args.mtp_steps) if args.mtp_steps is not None else (3 if is_loyal else 5)
+    k_ink = min(max(eff_mtp_steps, 1), 6)
 
     # Warmup compile all Metal pipelines
     print("[Bench] Warming up Apple Silicon Metal pipelines...")
@@ -529,13 +811,23 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     else:
         for _ in stream_generate_tokens(model, warm_ids, max_tokens=4, temp=0.0):
             pass
-        if drafter is not None:
+        if is_dflash:
+            for _ in speculative_stream_generate_qwen4_dflash(
+                model,
+                drafter,
+                warm_ids,
+                max_tokens=10,
+                temp=0.0,
+                adaptive_l1=(str(args.speculative).lower() == "auto"),
+            ):
+                pass
+        elif drafter is not None:
             for _ in speculative_stream_generate(
                 model,
                 drafter,
                 warm_ids,
-                max_tokens=args.mtp_steps + 2,
-                num_draft_tokens=args.mtp_steps,
+                max_tokens=eff_mtp_steps + 2,
+                num_draft_tokens=eff_mtp_steps,
                 temp=0.0,
                 shortlist_size=args.mtp_shortlist,
                 dynamic_mode=args.mtp_dynamic,
@@ -624,6 +916,30 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 "peak_memory_gb": round(_get_peak_gb(), 3),
             }
             tps_vals.append(tps)
+        elif is_dflash and isinstance(drafter, CoastlineQwen4DFlashDrafter):
+            dstats = DFlashSpecStats()
+            for st in speculative_stream_generate_qwen4_dflash(
+                model,
+                drafter,
+                pids,
+                max_tokens=tg_len,
+                temp=0.0,
+                eos_token_ids=eos_ids,
+                adaptive_l1=(str(args.speculative).lower() == "auto"),
+                stats_out=dstats,
+            ):
+                if st.token in eos_ids:
+                    break
+            mx.synchronize()
+            d = dstats.to_dict()
+            domain_results[dom] = {
+                "generation_tps": d["generation_tps"],
+                "mean_emitted_per_cycle": d["mean_emitted_per_cycle"],
+                "acceptance_rate_pct": d["acceptance_rate_pct"],
+                "active_memory_gb": d["active_memory_gb"],
+                "peak_memory_gb": d["peak_memory_gb"],
+            }
+            tps_vals.append(d["generation_tps"])
         elif drafter is not None:
             stats = SpeculativeStats()
             for st in speculative_stream_generate(
@@ -631,7 +947,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 drafter,
                 pids,
                 max_tokens=tg_len,
-                num_draft_tokens=args.mtp_steps,
+                num_draft_tokens=eff_mtp_steps,
                 temp=0.0,
                 eos_token_ids=eos_ids,
                 shortlist_size=args.mtp_shortlist,
@@ -680,7 +996,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     summary = {
         "model": str(args.model),
         "mtp_enabled": drafter is not None,
-        "mtp_steps": args.mtp_steps if drafter is not None else 0,
+        "mtp_steps": eff_mtp_steps if drafter is not None else 0,
         "mtp_shortlist": args.mtp_shortlist if drafter is not None else 0,
         "mtp_dynamic": args.mtp_dynamic if drafter is not None else "none",
         "pp_len": pp_len,
@@ -695,9 +1011,13 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
     print("=" * 72)
     mode_desc = (
-        f"MTP(K={args.mtp_steps}, S={args.mtp_shortlist}, {args.mtp_dynamic})"
-        if drafter is not None
-        else "Standalone (no MTP)"
+        f"DFlash2(L={drafter.config.block_size}, kv={getattr(model, 'kv_quant', 'bf16')})"
+        if is_dflash and isinstance(drafter, CoastlineQwen4DFlashDrafter)
+        else (
+            f"MTP(K={args.mtp_steps}, S={args.mtp_shortlist}, {args.mtp_dynamic})"
+            if drafter is not None
+            else f"Standalone (no MTP, kv={getattr(model, 'kv_quant', 'bf16')})"
+        )
     )
     print(f"Coastline MLX Benchmark — {mode_desc}")
     print(f"  Prompt Processing (pp{pp_len}): {summary['pp_tps']:8.2f} tok/s  ({pp_sec:.3f}s)")
