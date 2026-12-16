@@ -13,20 +13,31 @@ from coastline_mlx.inkling2 import (
     load_coastline_inkling2_drafter,
     resolve_inkling2_weight_path,
 )
+from coastline_mlx.loyal import (
+    DEFAULT_LOYAL_MODEL_ID,
+    LoyalQwen38Model,
+    is_loyal_gguf_source,
+    load_loyal_gguf,
+)
 from coastline_mlx.model import (
     CoastlineQwen38Model,
     _resolve_safetensors_path,
     load_coastline_27b_mlx,
 )
 from coastline_mlx.mtp import CoastlineMTPDrafter, load_coastline_mtp
-from coastline_mlx.qwen4.model import (
+from coastline_mlx.qwen4 import (
+    DFLASH_DEFAULT_REPO_ID,
+    CoastlineQwen4DFlashDrafter,
     CoastlineQwen4Model,
+    get_host_memory_gib,
     load_coastline_qwen4,
+    load_qwen4_dflash,
     resolve_qwen4_weight_paths,
 )
 
 DEFAULT_MODEL_ID: str = "inductiveML/Coastline-Qwen3.8-27B-1.77bit"
 DEFAULT_QWEN4_MODEL_ID: str = "inductiveML/Coastline-Qwen4-35B-A3B-2.41bit"
+DEFAULT_QWEN4_DFLASH_ID: str = DFLASH_DEFAULT_REPO_ID
 DEFAULT_INKLING2_MODEL_ID: str = "inductiveML/Coastline-Inkling-2-Mini-1.69bit"
 DEFAULT_MTP_MODEL_ID: str = "mlx-community/Qwen3.8-27B-MTP-4bit"
 
@@ -100,10 +111,46 @@ def _find_inkling2_speculator_path(
     return cands[0] if cands else None
 
 
+def _find_qwen4_dflash_source(
+    model_dir: Path,
+    *,
+    override: Optional[str | Path] = None,
+    allow_download: bool = False,
+) -> Optional[str | Path]:
+    """Resolve Qwen4 DFlash2 source (local first, with optional HF download).
+
+    Order:
+      1. Explicit `--dflash-dir` override (local directory or HF repo ID).
+      2. Bundled `dflash/` subdir inside `model_dir` (if config.json + *.safetensors present).
+      3. Already-cached local Hugging Face snapshot of `DEFAULT_QWEN4_DFLASH_ID` (zero network).
+      4. If `allow_download=True` (`--speculative on`, or `--speculative auto` on >=20 GiB Macs),
+         return `DEFAULT_QWEN4_DFLASH_ID` to fetch from Hugging Face.
+    """
+    if override is not None:
+        return override
+    bundled = model_dir / "dflash"
+    if bundled.is_dir() and (bundled / "config.json").is_file() and any(bundled.glob("*.safetensors")):
+        return bundled.absolute()
+    try:
+        from huggingface_hub import snapshot_download  # type: ignore
+
+        cached = snapshot_download(
+            repo_id=DEFAULT_QWEN4_DFLASH_ID,
+            local_files_only=True,
+            allow_patterns=["*.safetensors", "*.json"],
+        )
+        p = Path(cached).absolute()
+        if p.is_dir() and (p / "config.json").is_file() and any(p.glob("*.safetensors")):
+            return p
+    except Exception:
+        pass
+    return DEFAULT_QWEN4_DFLASH_ID if allow_download else None
+
+
 def load_eos_token_ids(
     model_dir: Path,
     tokenizer: Any,
-    model: Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model],
+    model: Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model, LoyalQwen38Model],
 ) -> Set[int]:
     """Collect all EOS / stop token IDs from generation_config, config, and tokenizer."""
     eos: Set[int] = set()
@@ -141,27 +188,63 @@ def load_model_and_tokenizer(
     use_mtp: bool = True,
     speculative: str = "auto",
     mtp_model: Optional[str | Path] = None,
+    dflash_dir: Optional[str | Path] = None,
+    dflash_q8: bool = True,
     repack_mode: str = "soa",
     use_dual_gemv: bool = True,
     engram_mode: str = "auto",
+    kv_quant: str = "auto",
     use_megakernel: bool = True,
     verbose: bool = True,
 ) -> Tuple[
-    Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model],
-    Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter]],
+    Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model, LoyalQwen38Model],
+    Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter, CoastlineQwen4DFlashDrafter]],
     Any,
     Set[int],
     Dict[str, Any],
     Path,
 ]:
-    """Auto-detect architecture and load model, optional speculator/MTP drafter, and tokenizer."""
+    """Auto-detect architecture and load model, optional speculator/MTP/DFlash2 drafter, and tokenizer."""
     from transformers import AutoTokenizer
+
+    spec_mode = "off" if (not use_mtp or str(speculative).lower() == "off") else str(speculative).lower()
+
+    if is_loyal_gguf_source(model_path_or_id):
+        model, tokenizer = load_loyal_gguf(
+            model_path_or_id,
+            weight_mode="auto",
+            kv_quant=kv_quant,
+            verbose=verbose,
+        )
+        gguf_dir = Path(getattr(model, "gguf_path", Path("."))).parent
+        drafter: Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter, CoastlineQwen4DFlashDrafter]] = None
+        if spec_mode != "off":
+            mtp_src = mtp_model if mtp_model is not None else DEFAULT_MTP_MODEL_ID
+            is_implicit_auto = (mtp_model is None) and (spec_mode == "auto")
+            try:
+                drafter = load_coastline_mtp(mtp_src, verbose=verbose)
+            except Exception as exc:
+                if not is_implicit_auto:
+                    raise
+                if verbose:
+                    print(
+                        f"[Coastline MTP] Auto-load skipped for Loyal GGUF ({exc}); "
+                        "falling back to standalone decode."
+                    )
+        eos_ids = load_eos_token_ids(gguf_dir, tokenizer, model)
+        manifest = {
+            "arch": "loyal_qwen35_tq1",
+            "weight_mode": model.weight_mode,
+            "kv_quant": model.kv_quant,
+            "weights_bytes": int(getattr(model, "weights_bytes", 6_152_700_000)),
+            "gguf_path": str(getattr(model, "gguf_path", "")),
+        }
+        return model, drafter, tokenizer, eos_ids, manifest, gguf_dir
 
     model_dir = resolve_model_dir(model_path_or_id)
     arch = detect_model_arch(model_dir)
-    spec_mode = "off" if (not use_mtp or str(speculative).lower() == "off") else str(speculative).lower()
 
-    drafter: Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter]] = None
+    drafter: Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter, CoastlineQwen4DFlashDrafter]] = None
     if arch == "inkling2_loop":
         model, manifest = load_coastline_inkling2(
             model_dir,
@@ -182,9 +265,31 @@ def load_model_and_tokenizer(
             model_dir,
             safetensors_path=safetensors_path,
             engram_mode=engram_mode,
+            kv_quant=kv_quant,
             use_megakernel=use_megakernel,
             verbose=verbose,
         )
+        if spec_mode != "off":
+            # Auto-download DFlash2 on >=20 GiB Macs in `auto` mode (16/18 GiB Macs keep strict
+            # <11 GB RAM budget unless bundled/cached or explicitly opted in via --speculative on / --dflash-dir).
+            allow_auto_dl = (spec_mode == "on") or (get_host_memory_gib() >= 20.0)
+            df_src = _find_qwen4_dflash_source(
+                model_dir,
+                override=dflash_dir,
+                allow_download=allow_auto_dl,
+            )
+            if df_src is not None:
+                is_implicit_auto = (dflash_dir is None) and (spec_mode == "auto")
+                try:
+                    drafter = load_qwen4_dflash(df_src, quantize_q8=dflash_q8, verbose=verbose)
+                except Exception as exc:
+                    if not is_implicit_auto:
+                        raise
+                    if verbose:
+                        print(
+                            f"[Coastline DFlash2] Auto-load skipped ({exc}); "
+                            "falling back to standalone decode."
+                        )
     else:
         weights_path = resolve_weights_path(model_dir, safetensors_path)
         model, manifest = load_coastline_27b_mlx(
@@ -207,18 +312,24 @@ def load(
     model_path_or_id: str | Path,
     *,
     engram_mode: str = "auto",
+    kv_quant: str = "auto",
     use_mtp: bool = True,
     speculative: str = "auto",
     mtp_model: Optional[str | Path] = None,
+    dflash_dir: Optional[str | Path] = None,
+    dflash_q8: bool = True,
     verbose: bool = True,
-) -> Tuple[Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model], Any]:
+) -> Tuple[Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model, LoyalQwen38Model], Any]:
     """Convenience API: `model, tokenizer = coastline_mlx.load(repo_or_path)`."""
     model, _, tokenizer, _, _, _ = load_model_and_tokenizer(
         model_path_or_id,
         use_mtp=use_mtp,
         speculative=speculative,
         mtp_model=mtp_model,
+        dflash_dir=dflash_dir,
+        dflash_q8=dflash_q8,
         engram_mode=engram_mode,
+        kv_quant=kv_quant,
         verbose=verbose,
     )
     return model, tokenizer
@@ -228,6 +339,7 @@ __all__ = [
     "DEFAULT_MODEL_ID",
     "DEFAULT_QWEN4_MODEL_ID",
     "DEFAULT_INKLING2_MODEL_ID",
+    "DEFAULT_LOYAL_MODEL_ID",
     "DEFAULT_MTP_MODEL_ID",
     "detect_model_arch",
     "resolve_model_dir",
